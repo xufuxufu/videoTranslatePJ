@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+*.db
+*.sqlite
+*.sqlite3
+*.xlsx
+*.xlsm
+kuakeBackup/
+backup_before_merge_*/
+media_project/
+logs/
+*.mp4
+*.mov
+*.jpg
+*.jpeg
+*.png
+*.webp
