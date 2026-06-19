@@ -30,6 +30,7 @@ import threading
 import hashlib
 import secrets
 import requests
+import tempfile
 from html import unescape
 from datetime import datetime
 from typing import List
@@ -105,6 +106,7 @@ WEB_DATA_DIR = os.path.join(PROGRAM_DIR, "网页版")
 ZIP_DIR = os.path.join(WEB_DATA_DIR, "打包下载")
 THUMB_DIR = os.path.join(WEB_DATA_DIR, "缩略图")
 RECYCLE_DIR = os.path.join(WEB_DATA_DIR, "回收站")
+RECEIPT_DIR = os.path.join(WEB_DATA_DIR, "小票")
 DB_PATH = os.path.join(WEB_DATA_DIR, "media_tasks.db")
 PROCESS_TIMEOUT_SECONDS = 600  # 单个处理程序最多运行10分钟，超时后当前任务失败并继续下一个
 IMAGE_BATCH_LIMIT = 8          # 图片批量处理：一次最多写入8条图片任务到Excel
@@ -123,11 +125,13 @@ LOGIN_COOKIE_DAYS = 7
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+RECEIPT_EXTS = set(IMAGE_EXTS)
 
 os.makedirs(UPLOAD_IMAGE_DIR, exist_ok=True)
 os.makedirs(UPLOAD_VIDEO_DIR, exist_ok=True)
 os.makedirs(ZIP_DIR, exist_ok=True)
 os.makedirs(THUMB_DIR, exist_ok=True)
+os.makedirs(RECEIPT_DIR, exist_ok=True)
 
 app = FastAPI(title="图片视频自动处理数据库版")
 
@@ -671,14 +675,14 @@ def expand_instagram_image_items(items, category: str):
             if image_urls:
                 total = len(image_urls)
                 for i, image_url in enumerate(image_urls, 1):
-                    out.append({"url": image_url, "title": f"{base_title} {i:02d}_{total:02d}"})
+                    out.append({"url": image_url, "title": f"{base_title} {i:02d}_{total:02d}", "source_url": item.get("source_url") or base_url})
                 continue
             detected_count = probe_instagram_sidecar_count(url)
             if detected_count:
                 n = max(1, min(50, int(detected_count)))
                 sep = "&" if "?" in base_url else "?"
                 for i in range(1, n + 1):
-                    out.append({"url": f"{base_url}{sep}img_index={i}", "title": f"{base_title} {i:02d}_{n:02d}"})
+                    out.append({"url": f"{base_url}{sep}img_index={i}", "title": f"{base_title} {i:02d}_{n:02d}", "source_url": item.get("source_url") or base_url})
                 continue
         out.append(item)
     return out
@@ -716,6 +720,7 @@ def expand_online_page_image_items(items, category: str):
             out.append({
                 "url": image_url,
                 "title": f"{title} {index:02d}/{total:02d}".strip(),
+                "source_url": item.get("source_url") or url,
             })
     return out
 
@@ -748,6 +753,7 @@ def init_db():
             media_kind TEXT,
             source_type TEXT,
             source TEXT,
+            source_url TEXT,
             product_name_input TEXT,
             product_name_detected TEXT,
             status TEXT,
@@ -776,6 +782,7 @@ def init_db():
             "media_kind": "TEXT",
             "source_type": "TEXT",
             "source": "TEXT",
+            "source_url": "TEXT",
             "product_name_input": "TEXT",
             "product_name_detected": "TEXT",
             "status": "TEXT",
@@ -803,19 +810,65 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_product ON tasks(product_name_detected, product_name_input)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_import_key ON tasks(import_key)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS receipts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT,
+            uploaded_at TEXT,
+            purchased_at TEXT,
+            store_name TEXT,
+            store_branch TEXT,
+            cashier_name TEXT,
+            receipt_number TEXT,
+            payment_method TEXT,
+            subtotal_amount REAL,
+            tax_amount REAL,
+            tax_free_amount REAL,
+            discount_amount REAL,
+            points_used REAL,
+            points_earned REAL,
+            points_balance REAL,
+            paid_amount REAL,
+            change_amount REAL,
+            raw_ocr_text TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+        """)
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS receipt_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            receipt_id INTEGER NOT NULL,
+            barcode TEXT,
+            product_name_ja TEXT,
+            product_name_cn TEXT,
+            quantity REAL,
+            unit_price REAL,
+            total_price REAL,
+            tax_rate REAL,
+            is_tax_free INTEGER DEFAULT 0,
+            category TEXT,
+            created_at TEXT,
+            FOREIGN KEY(receipt_id) REFERENCES receipts(id)
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_dates ON receipts(purchased_at, uploaded_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_store ON receipts(store_name, store_branch)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_items_product ON receipt_items(product_name_ja, product_name_cn)")
         conn.commit()
 
-def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None):
+def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None, source_url=""):
     init_db()
     batch_id = batch_id or uuid.uuid4().hex[:10]
     category = normalize_category(category, media_kind, source)
     with db_connect() as conn:
         cur = conn.execute("""
         INSERT INTO tasks
-        (batch_id, category, media_kind, source_type, source, product_name_input, product_name_detected,
+        (batch_id, category, media_kind, source_type, source, source_url, product_name_input, product_name_detected,
          status, error, created_at, started_at, finished_at, crf, preset, note, history_seq, history_task_id, import_key, output_json, thumbnail_path)
-        VALUES (?, ?, ?, ?, ?, ?, '', '等待中', '', ?, '', '', ?, ?, ?, '', '', NULL, '{}', '')
-        """, (batch_id, category, media_kind, source_type, source, product_name, now_str(), crf, preset, note))
+        VALUES (?, ?, ?, ?, ?, ?, ?, '', '等待中', '', ?, '', '', ?, ?, ?, '', '', NULL, '{}', '')
+        """, (batch_id, category, media_kind, source_type, source, source_url or (source if is_url(source) else ""), product_name, now_str(), crf, preset, note))
         conn.commit()
         return cur.lastrowid
 
@@ -1640,7 +1693,7 @@ def worker_loop():
 # =========================
 # 文件/打包
 # =========================
-def save_upload(upload: UploadFile):
+def save_upload(upload: UploadFile, numbered_name=""):
     original = safe_filename(upload.filename or f"upload_{uuid.uuid4().hex}")
     ext = os.path.splitext(original)[1].lower()
     if ext in IMAGE_EXTS:
@@ -1652,11 +1705,155 @@ def save_upload(upload: UploadFile):
     else:
         raise HTTPException(status_code=400, detail=f"不支持的文件类型：{ext}")
     os.makedirs(target_dir, exist_ok=True)
-    name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{original}"
+    if numbered_name and media_kind == "图片":
+        name = safe_filename(numbered_name, "图片") + ext
+        if os.path.exists(os.path.join(target_dir, name)):
+            name = f"{safe_filename(numbered_name, '图片')}_{uuid.uuid4().hex[:6]}{ext}"
+    else:
+        name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{original}"
     target = os.path.join(target_dir, name)
     with open(target, "wb") as f:
         shutil.copyfileobj(upload.file, f)
     return target, media_kind
+
+def build_batch_image_names(files, product_name=""):
+    total = len(files or [])
+    if total <= 1:
+        return [str(product_name or "").strip()] * total
+    names = []
+    for index, upload in enumerate(files, 1):
+        original = safe_filename(upload.filename or "")
+        ext = os.path.splitext(original)[1].lower()
+        if ext not in IMAGE_EXTS:
+            names.append(str(product_name or "").strip())
+            continue
+        base = str(product_name or "").strip() or os.path.splitext(original)[0] or "图片"
+        names.append(f"{base}_{index:02d}_{total:02d}")
+    return names
+
+def save_receipt_upload(upload: UploadFile):
+    original = safe_filename(upload.filename or f"receipt_{uuid.uuid4().hex}")
+    ext = os.path.splitext(original)[1].lower()
+    if ext not in RECEIPT_EXTS:
+        raise HTTPException(status_code=400, detail="小票当前只支持图片")
+    os.makedirs(RECEIPT_DIR, exist_ok=True)
+    name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{original}"
+    target = os.path.join(RECEIPT_DIR, name)
+    with open(target, "wb") as f:
+        shutil.copyfileobj(upload.file, f)
+    return target
+
+def find_tesseract_executable():
+    candidates = [
+        shutil.which("tesseract"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+        os.path.join(os.getenv("LOCALAPPDATA") or "", "Programs", "Tesseract-OCR", "tesseract.exe"),
+    ]
+    return next((x for x in candidates if x and os.path.isfile(x)), "")
+
+def run_tesseract_image(image_path):
+    exe = find_tesseract_executable()
+    if not exe:
+        return ""
+    cmd = [exe, image_path, "stdout", "-l", "jpn+eng", "--oem", "3", "--psm", "6"]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=120)
+    if proc.returncode == 0 and (proc.stdout or "").strip():
+        return proc.stdout.strip()
+    return ""
+
+def extract_receipt_ocr(file_path):
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext in IMAGE_EXTS:
+        return run_tesseract_image(file_path)
+    if ext == ".pdf" and shutil.which("pdftoppm") and find_tesseract_executable():
+        texts = []
+        with tempfile.TemporaryDirectory(prefix="receipt_pdf_") as tmp:
+            prefix = os.path.join(tmp, "page")
+            proc = subprocess.run(["pdftoppm", "-png", "-r", "220", file_path, prefix], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+            if proc.returncode == 0:
+                for page in sorted(Path(tmp).glob("page-*.png")):
+                    text = run_tesseract_image(str(page))
+                    if text:
+                        texts.append(text)
+        return "\n\n".join(texts)
+    return ""
+
+def receipt_number(value):
+    s = str(value or "").replace(",", "").replace("¥", "").replace("￥", "").strip()
+    match = re.search(r"-?\d+(?:\.\d+)?", s)
+    return float(match.group(0)) if match else None
+
+def parse_receipt_ocr(text):
+    raw = str(text or "")
+    lines = [re.sub(r"\s+", " ", x).strip() for x in raw.splitlines() if x.strip()]
+    meta = {k: None for k in [
+        "purchased_at", "store_name", "store_branch", "cashier_name", "receipt_number", "payment_method",
+        "subtotal_amount", "tax_amount", "tax_free_amount", "discount_amount", "points_used", "points_earned",
+        "points_balance", "paid_amount", "change_amount",
+    ]}
+    meta["store_name"] = lines[0][:120] if lines else None
+    date_match = re.search(r"(20\d{2})[\-/\.年](\d{1,2})[\-/\.月](\d{1,2})(?:日)?(?:\s+(\d{1,2})[:：](\d{2}))?", raw)
+    if date_match:
+        y, m, d, hh, mm = date_match.groups()
+        meta["purchased_at"] = f"{int(y):04d}-{int(m):02d}-{int(d):02d} {int(hh or 0):02d}:{int(mm or 0):02d}"
+    field_patterns = {
+        "cashier_name": r"(?:担当|レジ担当|店員|キャッシャー)[:：\s]*([^\n]+)",
+        "receipt_number": r"(?:(?:レシート|伝票|取引)(?:\s*No\.?)?|No\.?)[\s:#：]*([A-Za-z0-9\-]+)",
+        "store_branch": r"([^\n]{1,40}(?:店|支店))",
+    }
+    for key, pattern in field_patterns.items():
+        match = re.search(pattern, raw, flags=re.I)
+        if match:
+            meta[key] = match.group(1).strip()[:120]
+    payment = re.search(r"(現金|クレジット|カード|PayPay|LINE Pay|IC|電子マネー)", raw, flags=re.I)
+    if payment:
+        meta["payment_method"] = payment.group(1)
+    amount_labels = {
+        "subtotal_amount": ["小計"], "tax_amount": ["消費税", "内税", "税額"],
+        "tax_free_amount": ["免税", "Tax Free"], "discount_amount": ["値引", "割引"],
+        "points_used": ["ポイント利用"], "points_earned": ["付与ポイント", "獲得ポイント"],
+        "points_balance": ["ポイント残高"], "paid_amount": ["合計", "お支払", "預り"],
+        "change_amount": ["お釣", "釣銭"],
+    }
+    for line in lines:
+        for key, labels in amount_labels.items():
+            if any(label.lower() in line.lower() for label in labels):
+                nums = re.findall(r"-?[\d,]+(?:\.\d+)?", line)
+                if nums:
+                    meta[key] = receipt_number(nums[-1])
+    excluded = tuple(label for labels in amount_labels.values() for label in labels)
+    items = []
+    for line in lines:
+        if any(label.lower() in line.lower() for label in excluded):
+            continue
+        detailed = re.match(r"(.{2,80}?)\s+(\d+(?:\.\d+)?)\s*[x×]\s*[¥￥]?([\d,]+(?:\.\d+)?)\s+[¥￥]?([\d,]+(?:\.\d+)?)$", line, flags=re.I)
+        if detailed:
+            name, qty, unit, total = detailed.groups()
+        else:
+            match = re.match(r"(.{2,80}?)\s+[¥￥]?([\d,]+(?:\.\d+)?)$", line, flags=re.I)
+            if not match:
+                continue
+            name, total = match.groups()
+            qty, unit = "1", None
+        if re.fullmatch(r"[\d\-/:. ]+", name):
+            continue
+        quantity = float(qty or 1)
+        total_price = receipt_number(total)
+        items.append({
+            "barcode": "", "product_name_ja": name.strip(), "product_name_cn": "", "quantity": quantity,
+            "unit_price": receipt_number(unit) if unit is not None else ((total_price / quantity) if total_price is not None and quantity else None),
+            "total_price": total_price, "tax_rate": None, "is_tax_free": 1 if "免税" in line else 0,
+            "category": "",
+        })
+    return meta, items
+
+def get_receipt(receipt_id):
+    init_db()
+    with db_connect() as conn:
+        row = conn.execute("SELECT * FROM receipts WHERE id=?", (int(receipt_id),)).fetchone()
+        items = conn.execute("SELECT * FROM receipt_items WHERE receipt_id=? ORDER BY id", (int(receipt_id),)).fetchall()
+    return (dict(row) if row else None), [dict(x) for x in items]
 
 def get_output_paths_for_task(task):
     try:
@@ -2110,6 +2307,7 @@ html,body{{max-width:100%;overflow-x:hidden!important;}}
 .float-save-bar.show{{display:flex!important;}}
 .float-save-text{{font-size:14px!important;font-weight:900!important;line-height:1.25!important;}}
 .float-save-bar button{{width:auto!important;margin:0!important;background:#0f766e!important;color:#fff!important;border-radius:13px!important;padding:10px 14px!important;font-size:14px!important;font-weight:900!important;white-space:nowrap!important;}}
+.float-save-bar .delete-selected-btn{{background:#dc2626!important;}}
 @media(min-width:760px){{.float-save-bar{{left:50%!important;right:auto!important;transform:translateX(-50%)!important;width:min(520px, calc(100% - 32px))!important;bottom:24px!important;}}}}
 /* ===== end v8.3 ===== */
 </style>
@@ -2163,9 +2361,9 @@ function updateSelectedCount(){{
   const text=document.getElementById('float_save_text');
   if(bar) bar.classList.toggle('show', n > 0);
   if(text){{
-    if(imageCount>0 && videoCount>0) text.textContent='已选 '+imageCount+' 图 + '+videoCount+' 视频';
-    else if(imageCount>0) text.textContent='已选 '+imageCount+' 个图片';
-    else if(videoCount>0) text.textContent='已选 '+videoCount+' 个视频';
+    if(imageCount>0 && videoCount>0) text.textContent='已选 '+imageCount+' 个图 + '+videoCount+' 视频';
+    else if(imageCount>0) text.textContent='已选 '+imageCount+' 个图';
+    else if(videoCount>0) text.textContent='已选 '+videoCount+' 视频';
     else text.textContent='已选 0 个素材';
   }}
 }}
@@ -2312,6 +2510,24 @@ async function deleteTask(id){{
     alert('删除失败：' + e);
   }}
 }}
+async function deleteSelectedTasks(){{
+  const ids=checkedTaskIds();
+  if(!ids.length){{alert('请先勾选要删除的任务');return;}}
+  if(!confirm('确认删除选中的 '+ids.length+' 个任务吗？文件会移动到回收站。')) return;
+  if(!confirm('再次确认删除？删除后历史页将不显示，可在回收站查看。')) return;
+  try{{
+    const res=await fetch('/delete_tasks',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{ids:ids}})}});
+    const data=await res.json();
+    if(!data.ok){{alert(data.error||'批量删除失败');return;}}
+    clearSelectedHistory();
+    let message='已删除 '+data.deleted+' 个任务，文件已移动到回收站';
+    if(data.skipped) message += '，跳过 '+data.skipped+' 个';
+    if(data.failed) message += '，失败 '+data.failed+' 个';
+    window.location.href='/history?message='+encodeURIComponent(message);
+  }}catch(e){{
+    alert('批量删除失败：'+e);
+  }}
+}}
 document.addEventListener('input', function(e){{if(e.target && e.target.classList && e.target.classList.contains('task-check')) updateSelectedCount();}});
 document.addEventListener('change', function(e){{if(e.target && e.target.classList && e.target.classList.contains('task-check')) updateSelectedCount();}});
 document.addEventListener('click', function(e){{if(e.target && e.target.classList && e.target.classList.contains('task-check')) setTimeout(updateSelectedCount, 0);}});
@@ -2422,6 +2638,17 @@ def task_display_product_name(task):
         product = f"{product} {suffix_match.group(1)}"
     return product
 
+def task_original_url(task):
+    category = str(task.get("category") or "")
+    source_type = str(task.get("source_type") or "")
+    if category in {"自拍图", "自拍视频"} or source_type == "file":
+        return ""
+    for key in ["source_url", "original_url", "url", "source"]:
+        value = str(task.get(key) or "").strip()
+        if value.lower().startswith(("http://", "https://")):
+            return value
+    return ""
+
 def render_task_item(task, checkbox=True):
     outputs = get_output_paths_for_task(task)
     thumb = task.get("thumbnail_path") or ""
@@ -2446,10 +2673,12 @@ def render_task_item(task, checkbox=True):
     cb = f'<span class="task-select"><input class="task-check" type="checkbox" name="task_ids" value="{task["id"]}" data-media-kind="{h(media_kind)}" onchange="updateSelectedCount()" onclick="setTimeout(updateSelectedCount,0)"></span>' if checkbox else ""
 
     preview_path = preferred_preview_path(outputs)
-    preview_btn = f'<a class="btn btn3" href="/preview?path={h(preview_path)}">预览</a>' if preview_path else ''
+    preview_btn = f'<a class="btn btn3" href="/preview?path={h(preview_path)}&task_id={task["id"]}">预览</a>' if preview_path else ''
+    original_url = task_original_url(task)
+    source_btn = f'<a class="btn btn4" href="{h(original_url)}" target="_blank" rel="noopener">查看原链接</a>' if original_url else ''
     save_btn = f'<button type="button" onclick="saveOneTask({task["id"]})">保存</button>' if has_outputs else ''
     rerun_btn = f'<button type="button" class="btn4" onclick="rerunOne({task["id"]})">重跑</button>' if need_rerun else ''
-    action_html = preview_btn + save_btn + rerun_btn
+    action_html = preview_btn + source_btn + save_btn + rerun_btn
     action_class = "card-actions"
     if action_html.count("</") <= 1:
         action_class += " only-one"
@@ -2467,7 +2696,7 @@ def render_task_item(task, checkbox=True):
             seen_more_paths.add(path_key)
         label = output_label(k)
         if is_previewable(p):
-            more_links += f'<a class="btn btn3" href="/preview?path={h(p)}">{h(label)}</a>'
+            more_links += f'<a class="btn btn3" href="/preview?path={h(p)}&task_id={task["id"]}">{h(label)}</a>'
         if is_image_file(real_p) or is_video_file(real_p):
             ios_u = '/ios_save?path=' + quote(real_p, safe='')
             more_links += f'<button type="button" class="btn btn2" onclick="saveDirectUrlToAlbum(\'{h(ios_u)}\')">保存</button>'
@@ -2685,6 +2914,12 @@ def home():
   <h2>🏕️ 露营视频</h2>
   <p>适合线上链接下载的露营/户外视频。按“露营视频”分类处理。</p>
   <a class="btn easy-big-btn" href="/easy/camp">处理露营视频</a>
+</div>
+
+<div class="card">
+  <h2>🧾 发票 / 小票管理</h2>
+  <p class="small">上传图片或 PDF，自动 OCR 后可人工修正并搜索商品、日期和店铺。</p>
+  <a class="btn btn4" href="/receipts">打开小票管理</a>
 </div>
 
 <div class="card">
@@ -2950,6 +3185,7 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
 <div id="float_save_bar" class="float-save-bar">
   <div id="float_save_text" class="float-save-text">已选 0 个素材</div>
   <button type="button" onclick="openSaveModal()">保存到相册</button>
+  <button type="button" class="delete-selected-btn" onclick="deleteSelectedTasks()">删除选中</button>
 </div>
 
 <form id="zip_form" action="/zip_selected" method="post">
@@ -3005,10 +3241,205 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
 """
     return HTMLResponse(html_layout(body, "history"))
 
+@app.get("/receipts", response_class=HTMLResponse)
+def receipts_page(q: str = "", purchased_date: str = "", uploaded_date: str = "", message: str = ""):
+    init_db()
+    where = []
+    args = []
+    if q:
+        like = f"%{q}%"
+        where.append("(r.store_name LIKE ? OR r.store_branch LIKE ? OR EXISTS (SELECT 1 FROM receipt_items i WHERE i.receipt_id=r.id AND (i.product_name_ja LIKE ? OR i.product_name_cn LIKE ?)))")
+        args += [like, like, like, like]
+    if purchased_date:
+        where.append("r.purchased_at LIKE ?")
+        args.append(purchased_date + "%")
+    if uploaded_date:
+        where.append("r.uploaded_at LIKE ?")
+        args.append(uploaded_date + "%")
+    sql = "SELECT r.*, (SELECT COUNT(*) FROM receipt_items i WHERE i.receipt_id=r.id) item_count FROM receipts r"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY r.id DESC LIMIT 200"
+    with db_connect() as conn:
+        rows = [dict(x) for x in conn.execute(sql, args).fetchall()]
+    cards = []
+    for row in rows:
+        cards.append(f"""
+<div class="card">
+  <h2>{h(row.get('store_name') or '未识别店铺')}</h2>
+  <p class="small">购物：{h(row.get('purchased_at') or '未识别')}　上传：{h(row.get('uploaded_at') or '')}　商品 {int(row.get('item_count') or 0)} 件</p>
+  <p class="small">付款：{h(row.get('payment_method') or '')}　合计：{h(row.get('paid_amount') if row.get('paid_amount') is not None else '')}</p>
+  <a class="btn btn3" href="/receipts/{row['id']}/edit">查看 / 修正</a>
+  <a class="btn btn2" href="/receipts/{row['id']}/file" target="_blank">查看原文件</a>
+</div>""")
+    ocr_hint = "已检测到 Tesseract OCR。" if find_tesseract_executable() else "未检测到 Tesseract：文件仍会保存，请在编辑页人工录入。"
+    body = f"""
+{f'<div class="ok">{h(message)}</div>' if message else ''}
+<div class="card">
+  <h2>🧾 上传小票</h2>
+  <p class="small">{h(ocr_hint)}</p>
+  <form action="/receipts/upload" method="post" enctype="multipart/form-data">
+    <input type="file" name="file" accept="image/*,.pdf,application/pdf" required>
+    <button type="submit">上传并识别</button>
+  </form>
+</div>
+<div class="card">
+  <h2>搜索小票</h2>
+  <form method="get" action="/receipts">
+    <label>商品名 / 店名</label><input name="q" value="{h(q)}">
+    <label>购物日期</label><input type="date" name="purchased_date" value="{h(purchased_date)}">
+    <label>上传日期</label><input type="date" name="uploaded_date" value="{h(uploaded_date)}">
+    <button type="submit">搜索</button><a class="btn btn2" href="/receipts">清除</a>
+  </form>
+</div>
+{''.join(cards) if cards else '<div class="card"><p class="small">暂无小票记录。</p></div>'}
+<a class="btn btn2" href="/">返回首页</a>
+"""
+    return HTMLResponse(html_layout(body, "receipts"))
+
+@app.post("/receipts/upload")
+def receipt_upload(file: UploadFile = File(...)):
+    file_path = save_receipt_upload(file)
+    raw_text = extract_receipt_ocr(file_path)
+    meta, items = parse_receipt_ocr(raw_text)
+    stamp = now_str()
+    fields = [
+        "purchased_at", "store_name", "store_branch", "cashier_name", "receipt_number", "payment_method",
+        "subtotal_amount", "tax_amount", "tax_free_amount", "discount_amount", "points_used", "points_earned",
+        "points_balance", "paid_amount", "change_amount",
+    ]
+    with db_connect() as conn:
+        values = [meta.get(x) for x in fields]
+        cur = conn.execute(
+            f"INSERT INTO receipts (file_path, uploaded_at, {', '.join(fields)}, raw_ocr_text, created_at, updated_at) VALUES ({', '.join(['?'] * (len(fields) + 5))})",
+            [file_path, stamp] + values + [raw_text, stamp, stamp],
+        )
+        receipt_id = cur.lastrowid
+        for item in items:
+            conn.execute("""
+                INSERT INTO receipt_items
+                (receipt_id, barcode, product_name_ja, product_name_cn, quantity, unit_price, total_price, tax_rate, is_tax_free, category, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (receipt_id, item.get("barcode"), item.get("product_name_ja"), item.get("product_name_cn"), item.get("quantity"), item.get("unit_price"), item.get("total_price"), item.get("tax_rate"), int(item.get("is_tax_free") or 0), item.get("category"), stamp))
+        conn.commit()
+    message = "上传完成，请检查并修正识别结果。" if raw_text else "文件已保存；当前无可用OCR，请人工录入。"
+    return RedirectResponse(f"/receipts/{receipt_id}/edit?message={quote(message)}", status_code=303)
+
+def receipt_input(label, name, value="", input_type="text"):
+    return f'<label>{h(label)}</label><input type="{h(input_type)}" name="{h(name)}" value="{h(value if value is not None else "")}">'
+
+@app.get("/receipts/{receipt_id}/edit", response_class=HTMLResponse)
+def receipt_edit_page(receipt_id: int, message: str = ""):
+    receipt, items = get_receipt(receipt_id)
+    if not receipt:
+        raise HTTPException(status_code=404, detail="小票不存在")
+    rows = []
+    display_items = items + [{} for _ in range(max(3, 8 - len(items)))]
+    for index, item in enumerate(display_items):
+        rows.append(f"""
+<div class="card">
+  <b>商品 {index + 1}</b>
+  <input name="item_{index}_product_name_ja" placeholder="日文商品名" value="{h(item.get('product_name_ja') or '')}">
+  <input name="item_{index}_product_name_cn" placeholder="中文商品名" value="{h(item.get('product_name_cn') or '')}">
+  <input name="item_{index}_barcode" placeholder="条码" value="{h(item.get('barcode') or '')}">
+  <input name="item_{index}_quantity" type="number" step="0.01" placeholder="数量" value="{h(item.get('quantity') if item.get('quantity') is not None else '')}">
+  <input name="item_{index}_unit_price" type="number" step="0.01" placeholder="单价" value="{h(item.get('unit_price') if item.get('unit_price') is not None else '')}">
+  <input name="item_{index}_total_price" type="number" step="0.01" placeholder="合计" value="{h(item.get('total_price') if item.get('total_price') is not None else '')}">
+  <input name="item_{index}_tax_rate" type="number" step="0.01" placeholder="税率" value="{h(item.get('tax_rate') if item.get('tax_rate') is not None else '')}">
+  <label><input name="item_{index}_is_tax_free" type="checkbox" value="1" {'checked' if item.get('is_tax_free') else ''} style="width:auto">免税</label>
+  <input name="item_{index}_category" placeholder="分类" value="{h(item.get('category') or '')}">
+</div>""")
+    fields_html = "".join([
+        receipt_input("店名", "store_name", receipt.get("store_name")), receipt_input("分店", "store_branch", receipt.get("store_branch")),
+        receipt_input("购物时间", "purchased_at", receipt.get("purchased_at")), receipt_input("店员", "cashier_name", receipt.get("cashier_name")),
+        receipt_input("小票番号", "receipt_number", receipt.get("receipt_number")), receipt_input("支付方式", "payment_method", receipt.get("payment_method")),
+    ])
+    amount_fields = [("小计", "subtotal_amount"), ("税额", "tax_amount"), ("免税金额", "tax_free_amount"), ("折扣", "discount_amount"), ("使用积分", "points_used"), ("获得积分", "points_earned"), ("积分余额", "points_balance"), ("付款金额", "paid_amount"), ("找零", "change_amount")]
+    fields_html += "".join(receipt_input(label, name, receipt.get(name), "number") for label, name in amount_fields)
+    body = f"""
+{f'<div class="ok">{h(message)}</div>' if message else ''}
+<div class="card"><h2>编辑小票 #{receipt_id}</h2><a class="btn btn2" href="/receipts/{receipt_id}/file" target="_blank">查看原文件</a></div>
+<form method="post" action="/receipts/{receipt_id}/edit">
+<div class="card">{fields_html}<label>OCR 原文</label><textarea name="raw_ocr_text">{h(receipt.get('raw_ocr_text') or '')}</textarea></div>
+<input type="hidden" name="item_count" value="{len(display_items)}">
+{''.join(rows)}
+<button type="submit">保存修正</button><a class="btn btn2" href="/receipts">返回列表</a>
+</form>"""
+    return HTMLResponse(html_layout(body, "receipts"))
+
+@app.post("/receipts/{receipt_id}/edit")
+async def receipt_edit_save(receipt_id: int, request: Request):
+    receipt, _ = get_receipt(receipt_id)
+    if not receipt:
+        raise HTTPException(status_code=404, detail="小票不存在")
+    form = await request.form()
+    text_fields = ["purchased_at", "store_name", "store_branch", "cashier_name", "receipt_number", "payment_method", "raw_ocr_text"]
+    number_fields = ["subtotal_amount", "tax_amount", "tax_free_amount", "discount_amount", "points_used", "points_earned", "points_balance", "paid_amount", "change_amount"]
+    values = [str(form.get(x) or "").strip() for x in text_fields] + [receipt_number(form.get(x)) for x in number_fields] + [now_str(), receipt_id]
+    set_sql = ", ".join([f"{x}=?" for x in text_fields + number_fields] + ["updated_at=?"])
+    with db_connect() as conn:
+        conn.execute(f"UPDATE receipts SET {set_sql} WHERE id=?", values)
+        conn.execute("DELETE FROM receipt_items WHERE receipt_id=?", (receipt_id,))
+        item_count = min(100, max(0, int(form.get("item_count") or 0)))
+        for index in range(item_count):
+            name_ja = str(form.get(f"item_{index}_product_name_ja") or "").strip()
+            name_cn = str(form.get(f"item_{index}_product_name_cn") or "").strip()
+            barcode = str(form.get(f"item_{index}_barcode") or "").strip()
+            if not (name_ja or name_cn or barcode):
+                continue
+            conn.execute("""
+                INSERT INTO receipt_items
+                (receipt_id, barcode, product_name_ja, product_name_cn, quantity, unit_price, total_price, tax_rate, is_tax_free, category, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (receipt_id, barcode, name_ja, name_cn, receipt_number(form.get(f"item_{index}_quantity")), receipt_number(form.get(f"item_{index}_unit_price")), receipt_number(form.get(f"item_{index}_total_price")), receipt_number(form.get(f"item_{index}_tax_rate")), 1 if form.get(f"item_{index}_is_tax_free") else 0, str(form.get(f"item_{index}_category") or "").strip(), now_str()))
+        conn.commit()
+    return RedirectResponse(f"/receipts/{receipt_id}/edit?message={quote('已保存修正')}", status_code=303)
+
+@app.get("/receipts/{receipt_id}/file")
+def receipt_file(receipt_id: int):
+    receipt, _ = get_receipt(receipt_id)
+    if not receipt or not path_exists(receipt.get("file_path")):
+        raise HTTPException(status_code=404, detail="小票文件不存在")
+    path = physical_path(receipt["file_path"])
+    return FileResponse(path, filename=os.path.basename(path))
+
 @app.post("/delete_task/{task_id}")
 def delete_task(task_id: int):
     result = soft_delete_task(task_id)
     return JSONResponse(result, status_code=200 if result.get("ok") else 400)
+
+@app.post("/delete_tasks")
+def delete_tasks(payload: dict):
+    ids = payload.get("ids") if isinstance(payload, dict) else []
+    if not isinstance(ids, list) or not ids:
+        return JSONResponse({"ok": False, "error": "没有选择任务"}, status_code=400)
+    deleted = 0
+    skipped = 0
+    failed = 0
+    details = []
+    for raw_id in ids:
+        try:
+            task_id = int(raw_id)
+        except Exception:
+            failed += 1
+            details.append({"id": raw_id, "ok": False, "error": "任务ID无效"})
+            continue
+        result = soft_delete_task(task_id)
+        error = str(result.get("error") or "")
+        if result.get("ok"):
+            deleted += 1
+        elif "处理中" in error:
+            skipped += 1
+        else:
+            failed += 1
+        details.append({"id": task_id, **result})
+    return JSONResponse({
+        "ok": True,
+        "deleted": deleted,
+        "skipped": skipped,
+        "failed": failed,
+        "details": details,
+    })
 
 @app.get("/trash", response_class=HTMLResponse)
 def trash(message: str = ""):
@@ -3078,6 +3509,7 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
 
     for item in items:
         item["url"] = clean_instagram_tracking_url(item.get("url"))
+        item["source_url"] = item.get("source_url") or item["url"]
     items = expand_instagram_image_items(items, category)
     items = expand_online_page_image_items(items, category)
 
@@ -3091,7 +3523,7 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
             kind = "视频"
         else:
             kind = guess_kind_from_url_or_file(link)
-        create_task(category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id)
+        create_task(category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link)
     worker_loop()
     return RedirectResponse("/", status_code=303)
 
@@ -3111,14 +3543,16 @@ def upload_files(category: str = Form(""), product_name: str = Form(""), files: 
         if category == "自拍视频" and ext not in VIDEO_EXTS:
             return RedirectResponse("/easy/upload?error=" + quote("自拍视频只允许选择视频"), status_code=303)
     batch_id = uuid.uuid4().hex[:10]
-    for f in files:
-        path, media_kind = save_upload(f)
+    batch_names = build_batch_image_names(files, product_name)
+    for index, f in enumerate(files):
+        numbered_name = batch_names[index]
+        path, media_kind = save_upload(f, numbered_name=numbered_name if len(files) > 1 else "")
         # 用户选择优先，避免自动识别误判。
         if category == "自拍图":
             media_kind = "图片"
         elif category == "自拍视频":
             media_kind = "视频"
-        create_task(category, media_kind, "file", path, product_name=product_name, note="网页批量上传", batch_id=batch_id)
+        create_task(category, media_kind, "file", path, product_name=numbered_name, note="网页批量上传", batch_id=batch_id)
     worker_loop()
     return RedirectResponse("/", status_code=303)
 
@@ -3143,7 +3577,7 @@ def thumbnail(task_id: int):
     return FileResponse(physical_path(row["thumbnail_path"]), media_type="image/jpeg")
 
 @app.get("/preview", response_class=HTMLResponse)
-def preview(request: Request, path: str):
+def preview(request: Request, path: str, task_id: int = 0):
     path = physical_path(path)
     allowed_roots = [os.path.abspath(SYNC_OUTPUT_DIR), os.path.abspath(os.path.dirname(PROCESSOR_SCRIPT))]
     if not any(os.path.commonpath([path, root]) == root for root in allowed_roots if os.path.exists(root)):
@@ -3160,6 +3594,12 @@ def preview(request: Request, path: str):
         "name=保存素材到相册"
         f"&input=text&text={quote(inline_url, safe='')}"
     )
+    original_url = ""
+    if task_id:
+        with db_connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+        if row:
+            original_url = task_original_url(dict(row))
     if ext in IMAGE_EXTS:
         media = f'<img class="preview-media" src="/inline?path={h(path)}">'
     elif ext in VIDEO_EXTS:
@@ -3187,6 +3627,7 @@ def preview(request: Request, path: str):
     如果快捷指令失败，可点「iPhone打开独立页」或「保存到文件App/下载」。
   </div>
   <a class="btn btn3" href="{iphone_shortcut}">iPhone一键保存</a>
+  {f'<a class="btn btn4" href="{h(original_url)}" target="_blank" rel="noopener">查看原链接</a>' if original_url else ''}
   <a class="btn btn3" href="{inline_url}" target="_blank">iPhone打开独立页</a>
   <a class="btn btn2" href="/download?path={h(path)}">保存到文件App/下载</a>
   <a class="btn btn2" href="/ios_shortcut">快捷指令设置</a>

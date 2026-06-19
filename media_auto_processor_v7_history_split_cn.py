@@ -162,8 +162,8 @@ FINAL_VIDEO_ROOT = os.path.join(SYNC_OUTPUT_DIR, "2.视频")
 RUN_FOREVER = False
 POLL_SECONDS = 10
 
-DEFAULT_CRF = 23
-DEFAULT_PRESET = "fast"
+DEFAULT_CRF = 28
+DEFAULT_PRESET = "veryfast"
 FFMPEG_THREADS = 2
 
 # 视频输出规格：同时输出 9比16 和 3比4
@@ -185,6 +185,8 @@ VIDEO_WATERMARK_POSITION_Y_HIGH = 0.28
 IMAGE_OUTPUT_SIZE = 1200
 IMAGE_JPEG_QUALITY = 94
 IMAGE_SELFIE_RATIOS = ("原图比例", "1比1")
+SELFIE_ORIGINAL_RATIO_MAX_WIDTH = 1080
+SELFIE_PROCESSED_MAX_BYTES = 3 * 1024 * 1024
 IMAGE_WATERMARK_FONT_SIZE = 38
 
 # 图片水印：2 个淡水印，智能选位置/颜色，并带一点随机位置/角度
@@ -1208,6 +1210,7 @@ def build_vf_filter(watermark_text, ratio_label="9比16"):
     target_w, target_h = ratio_map.get(str(ratio_label), ratio_map.get("9比16", (1080, 1920)))
 
     base_filter = (
+        "scale='if(gt(ih,1080),-2,iw)':'if(gt(ih,1080),1080,ih)':flags=lanczos,"
         "crop=trunc(iw*0.98/2)*2:trunc(ih*0.98/2)*2,"
         f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={target_w}:{target_h},"
@@ -1249,8 +1252,42 @@ def build_vf_filter(watermark_text, ratio_label="9比16"):
     return base_filter + "," + wm_filter
 
 
+def get_video_resolution(path):
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height",
+            "-of", "json",
+            path,
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=30)
+        if proc.returncode != 0:
+            return None, None
+        data = json.loads(proc.stdout or "{}")
+        stream = (data.get("streams") or [{}])[0]
+        return int(stream.get("width") or 0) or None, int(stream.get("height") or 0) or None
+    except Exception:
+        return None, None
+
+
 def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, preset=DEFAULT_PRESET, ratio_label="9比16"):
     vf_filter = build_vf_filter(watermark_text, ratio_label=ratio_label)
+    in_w, in_h = get_video_resolution(input_video)
+    downsample_1080 = bool(in_h and in_h > 1080)
+    pre_w = in_w
+    pre_h = 1080 if downsample_1080 else in_h
+    if downsample_1080 and in_w and in_h:
+        pre_w = int(round(in_w * (1080 / in_h)))
+        if pre_w % 2:
+            pre_w += 1
+    ratio_map = {label: (w, h) for label, w, h in VIDEO_RATIOS}
+    out_w, out_h = ratio_map.get(str(ratio_label), ratio_map.get("9比16", (1080, 1920)))
+    logging.info(
+        "视频压缩分辨率：原始=%sx%s 预处理=%sx%s 最终=%sx%s 触发1080P降采样=%s crf=%s preset=%s",
+        in_w or "未知", in_h or "未知", pre_w or "未知", pre_h or "未知",
+        out_w, out_h, "是" if downsample_1080 else "否", crf, preset
+    )
     # v15：不剪视频开头，保留前面内容。音频只重置时间戳。
     af_filter = "asetpts=PTS-STARTPTS"
 
@@ -1916,6 +1953,61 @@ def draw_smart_watermark(img, text):
     return Image.alpha_composite(img, wm_layer).convert("RGB")
 
 
+SELFIE_ZHAOCAIMAO_FONT_SIZE = 60
+SELFIE_CHIBAKANNA_FONT_SIZE = int(SELFIE_ZHAOCAIMAO_FONT_SIZE * 1.25 * 0.75)
+SELFIE_WATERMARK_ANGLE = 25
+
+def get_fixed_selfie_watermark_font_size(text):
+    return SELFIE_CHIBAKANNA_FONT_SIZE if "chibakanna" in str(text or "").lower() else SELFIE_ZHAOCAIMAO_FONT_SIZE
+
+def load_fixed_selfie_watermark_font(text, size):
+    if "chibakanna" in str(text or "").lower():
+        return load_font(size)
+    bold_candidates = [
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\meiryob.ttc",
+        r"C:\fonts\MPLUSRounded1c-ExtraBold.ttf",
+        r"C:\fonts\MPLUSRounded1c-Bold.ttf",
+    ]
+    for fp in bold_candidates:
+        try:
+            if os.path.exists(fp):
+                return ImageFont.truetype(fp, size=size)
+        except Exception:
+            continue
+    return load_font(size)
+
+def draw_fixed_selfie_watermark(img, text):
+    if not text:
+        return img.convert("RGB")
+
+    base = img.convert("RGBA")
+    font_size = get_fixed_selfie_watermark_font_size(text)
+    font = load_fixed_selfie_watermark_font(text, font_size)
+    tw, th = get_text_bbox(text, font)
+
+    pad = max(12, int(font_size * 0.35))
+    text_layer = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (255, 255, 255, 0))
+    draw = ImageDraw.Draw(text_layer)
+    draw.text((pad, pad), text, font=font, fill=(255, 255, 255, 255))
+    rotated = text_layer.rotate(SELFIE_WATERMARK_ANGLE, expand=True, resample=Image.Resampling.BICUBIC)
+
+    positions = [
+        (int(base.width * 0.12), int(base.height * 0.18)),
+        (
+            int(base.width - rotated.width - base.width * 0.12),
+            int(base.height - rotated.height - base.height * 0.18),
+        ),
+    ]
+    for x, y in positions:
+        x = max(0, min(base.width - rotated.width, x))
+        y = max(0, min(base.height - rotated.height, y))
+        base.alpha_composite(rotated, (x, y))
+    return base.convert("RGB")
+
+
 def apply_cream_color_grade(img):
     """轻微奶油/日杂感：只做小幅度，不做夸张滤镜。"""
     if not ENABLE_CREAM_COLOR_GRADE:
@@ -2066,10 +2158,36 @@ def write_publish_copy_file(out_dir, base_name, product_name, body_text="", sour
         f.write((hashtags or fallback_hashtags(product_name, source_text)).strip() + "\n")
     return path
 
-def process_image(input_image, output_image, watermark_text, remove_existing_wm=False, variant="1比1"):
+def save_jpeg_with_size_limit(img, output_image, max_bytes=None):
+    os.makedirs(os.path.dirname(output_image), exist_ok=True)
+    if not max_bytes:
+        img.save(output_image, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True, progressive=True)
+        return
+    for quality in [92, 90, 88, 86, 84, 82, 80, 78]:
+        img.save(output_image, format="JPEG", quality=quality, optimize=True, progressive=True)
+        if os.path.getsize(output_image) <= max_bytes:
+            return
+    logging.warning("自拍图处理版仍超过 3MB：%s %.2fMB", output_image, file_size_mb(output_image))
+
+
+def resize_original_ratio_for_selfie(img, max_width=SELFIE_ORIGINAL_RATIO_MAX_WIDTH):
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    if img.width <= max_width:
+        return img
+    new_h = max(1, int(round(img.height * (max_width / img.width))))
+    return img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+
+def process_image(
+    input_image, output_image, watermark_text, remove_existing_wm=False, variant="1比1",
+    selfie_fixed_watermark=False, selfie_original_ratio_resize=False, max_output_bytes=None
+):
     with Image.open(input_image) as img:
         if variant == "原图比例":
-            out = ImageOps.exif_transpose(img).convert("RGB")
+            if selfie_original_ratio_resize:
+                out = resize_original_ratio_for_selfie(img)
+            else:
+                out = ImageOps.exif_transpose(img).convert("RGB")
         elif variant == "1比1完整入框":
             out = fit_square_with_blurred_background(img, IMAGE_OUTPUT_SIZE)
         else:
@@ -2077,9 +2195,11 @@ def process_image(input_image, output_image, watermark_text, remove_existing_wm=
         out = apply_cream_color_grade(out)
         if remove_existing_wm:
             out = remove_existing_watermark_soft(out)
-        out = draw_smart_watermark(out, watermark_text)
-        os.makedirs(os.path.dirname(output_image), exist_ok=True)
-        out.save(output_image, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True, progressive=True)
+        if selfie_fixed_watermark:
+            out = draw_fixed_selfie_watermark(out, watermark_text)
+        else:
+            out = draw_smart_watermark(out, watermark_text)
+        save_jpeg_with_size_limit(out, output_image, max_bytes=max_output_bytes)
     if not os.path.exists(output_image):
         raise RuntimeError("图片生成后文件不存在")
 
@@ -2370,6 +2490,9 @@ def process_image_row(ws, row, header_map, seq_counter, source=None, from_watch_
                     wm["text"],
                     remove_existing_wm=remove_existing_wm,
                     variant="原图比例" if ratio_label == "原图比例" else "1比1完整入框",
+                    selfie_fixed_watermark=(big_category == "自拍图"),
+                    selfie_original_ratio_resize=(big_category == "自拍图" and ratio_label == "原图比例"),
+                    max_output_bytes=SELFIE_PROCESSED_MAX_BYTES if big_category == "自拍图" else None,
                 )
                 info = image_info(out_path)
                 variant_key = f"{key}_{ratio_label}"
