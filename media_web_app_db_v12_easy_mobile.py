@@ -31,6 +31,7 @@ import hashlib
 import secrets
 import requests
 import tempfile
+import logging
 from html import unescape
 from datetime import datetime
 from typing import List
@@ -814,6 +815,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS receipts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             file_path TEXT,
+            preprocessed_image_path TEXT,
             uploaded_at TEXT,
             purchased_at TEXT,
             store_name TEXT,
@@ -856,6 +858,9 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_receipts_store ON receipts(store_name, store_branch)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_items_receipt ON receipt_items(receipt_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_receipt_items_product ON receipt_items(product_name_ja, product_name_cn)")
+        receipt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(receipts)").fetchall()}
+        if "preprocessed_image_path" not in receipt_cols:
+            conn.execute("ALTER TABLE receipts ADD COLUMN preprocessed_image_path TEXT")
         conn.commit()
 
 def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None, source_url=""):
@@ -1752,20 +1757,101 @@ def find_tesseract_executable():
     ]
     return next((x for x in candidates if x and os.path.isfile(x)), "")
 
+def receipt_preprocess_image(input_path, output_path=""):
+    from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+    import numpy as np
+
+    image = ImageOps.exif_transpose(Image.open(input_path)).convert("RGB")
+    original_w, original_h = image.size
+    detect = image.copy()
+    detect.thumbnail((1200, 1600), Image.Resampling.LANCZOS)
+    rgb = np.asarray(detect, dtype=np.int16)
+    gray_arr = (rgb[:, :, 0] * 299 + rgb[:, :, 1] * 587 + rgb[:, :, 2] * 114) // 1000
+    saturation = rgb.max(axis=2) - rgb.min(axis=2)
+    bright_limit = max(145, int(np.percentile(gray_arr, 55)))
+    paper_mask = ((gray_arr >= bright_limit) & (saturation <= 58)).astype("uint8") * 255
+    mask = Image.fromarray(paper_mask, mode="L").filter(ImageFilter.MedianFilter(5))
+    mask = mask.filter(ImageFilter.MaxFilter(31)).filter(ImageFilter.MinFilter(21))
+    bbox = mask.getbbox()
+    if bbox:
+        x1, y1, x2, y2 = bbox
+        area_ratio = ((x2 - x1) * (y2 - y1)) / max(1, detect.width * detect.height)
+        if area_ratio >= 0.18:
+            sx, sy = original_w / detect.width, original_h / detect.height
+            margin_x = int((x2 - x1) * sx * 0.025)
+            margin_y = int((y2 - y1) * sy * 0.018)
+            crop_box = (
+                max(0, int(x1 * sx) - margin_x), max(0, int(y1 * sy) - margin_y),
+                min(original_w, int(x2 * sx) + margin_x), min(original_h, int(y2 * sy) + margin_y),
+            )
+            image = image.crop(crop_box)
+
+    deskew_sample = ImageOps.grayscale(image)
+    deskew_sample.thumbnail((900, 1400), Image.Resampling.LANCZOS)
+    scores = []
+    for angle in range(-7, 8):
+        rotated = deskew_sample.rotate(angle, resample=Image.Resampling.BILINEAR, expand=False, fillcolor=255)
+        dark = np.asarray(rotated) < 175
+        projection = dark.sum(axis=1).astype(float)
+        scores.append((float(np.var(projection)), angle))
+    scores.sort(reverse=True)
+    best_score, best_angle = scores[0]
+    zero_score = next(score for score, angle in scores if angle == 0)
+    if best_angle and best_score > zero_score * 1.04:
+        image = image.rotate(best_angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor="white")
+    else:
+        best_angle = 0
+
+    scale = min(2.5, 3200 / max(1, image.width), 10000 / max(1, image.height))
+    scale = max(1.0, scale)
+    if scale > 1.01:
+        image = image.resize((int(round(image.width * scale)), int(round(image.height * scale))), Image.Resampling.LANCZOS)
+    gray = ImageOps.grayscale(image)
+    gray = ImageOps.autocontrast(gray, cutoff=1)
+    gray = gray.filter(ImageFilter.MedianFilter(3))
+    gray = ImageEnhance.Contrast(gray).enhance(1.55)
+    arr = np.asarray(gray, dtype=np.int16)
+    local_mean = np.asarray(gray.filter(ImageFilter.BoxBlur(18)), dtype=np.int16)
+    binary = np.where((arr < local_mean - 9) | (arr < 75), 0, 255).astype("uint8")
+    processed = Image.fromarray(binary, mode="L")
+    if not output_path:
+        output_path = os.path.splitext(input_path)[0] + "_ocr_preprocessed.png"
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    processed.save(output_path, format="PNG", optimize=True)
+    return output_path
+
+def score_receipt_ocr_text(text):
+    value = str(text or "")
+    compact_len = len(re.sub(r"\s+", "", value))
+    lines = [x.strip() for x in value.splitlines() if x.strip()]
+    short_noise = sum(1 for x in lines if len(x) <= 2)
+    amount_hits = len(re.findall(r"(?:[¥￥\\]\s*)?[\d,]{3,}", value))
+    date_hits = len(re.findall(r"20\d{2}(?:年|[/.\-])\d{1,2}(?:月|[/.\-])\d{1,2}", value))
+    jan_hits = len(re.findall(r"(?<!\d)\d{13}(?!\d)", value))
+    keyword_hits = sum(1 for word in ["合計", "小計", "税", "現金", "クレカ", "ポイント", "JAN", "No"] if word.lower() in value.lower())
+    return compact_len + amount_hits * 24 + date_hits * 60 + jan_hits * 80 + keyword_hits * 18 - short_noise * 8 - max(0, len(lines) - 120) * 2
+
 def run_tesseract_image(image_path):
     exe = find_tesseract_executable()
     if not exe:
         return ""
-    cmd = [exe, image_path, "stdout", "-l", "jpn+eng", "--oem", "3", "--psm", "6"]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=120)
-    if proc.returncode == 0 and (proc.stdout or "").strip():
-        return proc.stdout.strip()
+    results = []
+    for psm in [6, 4, 11]:
+        cmd = [exe, image_path, "stdout", "-l", "jpn+eng", "--oem", "3", "--psm", str(psm)]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=180)
+        text = (proc.stdout or "").strip() if proc.returncode == 0 else ""
+        results.append((score_receipt_ocr_text(text), psm, text))
+    results.sort(reverse=True, key=lambda item: item[0])
+    if results:
+        logging.info("小票OCR策略得分：%s，选择 psm=%s", [(p, s) for s, p, _ in results], results[0][1])
+        return results[0][2]
     return ""
 
-def extract_receipt_ocr(file_path):
+def extract_receipt_ocr(file_path, preprocessed_image_path=""):
     ext = os.path.splitext(file_path)[1].lower()
     if ext in IMAGE_EXTS:
-        return run_tesseract_image(file_path)
+        processed = receipt_preprocess_image(file_path, preprocessed_image_path)
+        return run_tesseract_image(processed)
     if ext == ".pdf" and shutil.which("pdftoppm") and find_tesseract_executable():
         texts = []
         with tempfile.TemporaryDirectory(prefix="receipt_pdf_") as tmp:
@@ -1780,7 +1866,7 @@ def extract_receipt_ocr(file_path):
     return ""
 
 def receipt_number(value):
-    s = str(value or "").replace(",", "").replace("¥", "").replace("￥", "").strip()
+    s = str(value or "").replace(",", "").replace("¥", "").replace("￥", "").replace("\\", "").strip()
     match = re.search(r"-?\d+(?:\.\d+)?", s)
     return float(match.group(0)) if match else None
 
@@ -1790,41 +1876,135 @@ def parse_receipt_ocr(text):
     meta = {k: None for k in [
         "purchased_at", "store_name", "store_branch", "cashier_name", "receipt_number", "payment_method",
         "subtotal_amount", "tax_amount", "tax_free_amount", "discount_amount", "points_used", "points_earned",
-        "points_balance", "paid_amount", "change_amount",
+        "points_balance", "paid_amount", "change_amount", "total_amount",
     ]}
-    meta["store_name"] = lines[0][:120] if lines else None
-    date_match = re.search(r"(20\d{2})[\-/\.年](\d{1,2})[\-/\.月](\d{1,2})(?:日)?(?:\s+(\d{1,2})[:：](\d{2}))?", raw)
+    known_store = re.search(r"(KIDDY\s*LAND|[I1]?DDY\s*LAND|HANDS|HAN[DP]S|キデイランド|キディランド|ハンズ)", raw, flags=re.I)
+    if known_store:
+        store = known_store.group(1)
+        if re.search(r"DDY\s*LAND", store, flags=re.I):
+            store = "KIDDY LAND"
+        elif re.search(r"HAN[DP]S", store, flags=re.I):
+            store = "HANDS"
+        meta["store_name"] = store
+    else:
+        meta["store_name"] = lines[0][:120] if lines else None
+    date_match = re.search(r"(20\d{2})\s*(?:年|[\-/\.])\s*(\d{1,2})\s*(?:月|[\-/\.])\s*(\d{1,2})(?:\s*日)?(?:\s*[(（][^)）]{1,4}[)）])?(?:\s+(\d{1,2})[:：](\d{2})(?::(\d{2}))?)?", raw)
     if date_match:
-        y, m, d, hh, mm = date_match.groups()
-        meta["purchased_at"] = f"{int(y):04d}-{int(m):02d}-{int(d):02d} {int(hh or 0):02d}:{int(mm or 0):02d}"
+        y, m, d, hh, mm, ss = date_match.groups()
+        ss = re.sub(r"\D", "", ss or "")
+        meta["purchased_at"] = f"{int(y):04d}-{int(m):02d}-{int(d):02d} {int(hh or 0):02d}:{int(mm or 0):02d}" + (f":{int(ss):02d}" if ss else "")
     field_patterns = {
         "cashier_name": r"(?:担当|レジ担当|店員|キャッシャー)[:：\s]*([^\n]+)",
-        "receipt_number": r"(?:(?:レシート|伝票|取引)(?:\s*No\.?)?|No\.?)[\s:#：]*([A-Za-z0-9\-]+)",
+        "receipt_number": r"(?:(?:レシート|伝票|取引|POS)(?:\s*No\.?)?|No\.?)[\s:#：]*([A-Za-z0-9\-]+)",
         "store_branch": r"([^\n]{1,40}(?:店|支店))",
     }
     for key, pattern in field_patterns.items():
         match = re.search(pattern, raw, flags=re.I)
         if match:
             meta[key] = match.group(1).strip()[:120]
-    payment = re.search(r"(現金|クレジット|カード|PayPay|LINE Pay|IC|電子マネー)", raw, flags=re.I)
-    if payment:
-        meta["payment_method"] = payment.group(1)
+    for payment_label in ("クレカ", "電子決済", "クレジット", "カード", "現金", "PayPay", "LINE Pay", "IC", "電子マネー", "商品券", "楽天ポイント", "ポイント"):
+        if re.search(re.escape(payment_label), raw, flags=re.I):
+            meta["payment_method"] = payment_label
+            break
+
+    def line_amount(line):
+        currency = re.findall(r"[¥￥\\]\s*(-?[\d,]+(?:\.\d+)?)", line)
+        if currency:
+            return receipt_number(currency[-1])
+        values = re.findall(r"-?[\d,]+(?:\.\d+)?", line)
+        return receipt_number(values[-1]) if values else None
+
     amount_labels = {
-        "subtotal_amount": ["小計"], "tax_amount": ["消費税", "内税", "税額"],
+        "tax_amount": ["消費税", "内税", "税額"],
         "tax_free_amount": ["免税", "Tax Free"], "discount_amount": ["値引", "割引"],
         "points_used": ["ポイント利用"], "points_earned": ["付与ポイント", "獲得ポイント"],
-        "points_balance": ["ポイント残高"], "paid_amount": ["合計", "お支払", "預り"],
+        "points_balance": ["ポイント残高", "利用可能ポイント"],
         "change_amount": ["お釣", "釣銭"],
     }
+    total_values = []
+    subtotal_values = []
+    paid_values = []
+    gift_values = []
+    price_discount_values = []
+    total_exclusions = ("お支払", "支払い", "払い計", "ポイント", "商品券", "券計", "クーポン", "値引", "割引", "おつり", "お釣", "釣銭", "対象額", "小計")
     for line in lines:
+        compact_line = re.sub(r"\s+", "", line)
+        amount = line_amount(line)
+        if amount is None:
+            continue
+
+        is_total = bool(re.search(r"(?:合計|合言十|合言計)", compact_line, flags=re.I))
+        if is_total and not any(label.lower() in compact_line.lower() for label in total_exclusions):
+            if amount >= 0:
+                total_values.append(amount)
+        if "小計" in compact_line and not any(label in compact_line for label in ("%", "税額")) and amount >= 0:
+            subtotal_values.append(amount)
+
+        is_gift = any(label.lower() in compact_line.lower() for label in ("その他PARCO券", "PARCO券", "商品券", "クーポン"))
+        is_price_discount = any(label in compact_line for label in ("値引", "割引"))
+        is_payment = any(label.lower() in compact_line.lower() for label in ("お支払", "支払い計", "払い計", "クレカ", "電子決済", "現金", "PayPay"))
+        if is_gift and not is_payment and amount > 0:
+            gift_values.append(amount)
+        elif is_price_discount and amount > 0:
+            price_discount_values.append(amount)
+        if is_payment and not any(label.lower() in compact_line.lower() for label in ("おつり", "お釣", "釣銭", "ポイント支払い")) and amount >= 0:
+            paid_values.append(amount)
+
         for key, labels in amount_labels.items():
-            if any(label.lower() in line.lower() for label in labels):
-                nums = re.findall(r"-?[\d,]+(?:\.\d+)?", line)
-                if nums:
-                    meta[key] = receipt_number(nums[-1])
-    excluded = tuple(label for labels in amount_labels.values() for label in labels)
+            if any(label.lower() in compact_line.lower() for label in labels):
+                meta[key] = amount
+
+    total_amount = total_values[-1] if total_values else (subtotal_values[-1] if subtotal_values else None)
+    meta["total_amount"] = total_amount
+    # Keep the existing DB field as the persisted receipt total; no schema change.
+    meta["subtotal_amount"] = total_amount
+    if gift_values:
+        meta["discount_amount"] = sum(gift_values)
+    elif price_discount_values:
+        meta["discount_amount"] = sum(price_discount_values)
+    if paid_values:
+        meta["paid_amount"] = paid_values[-1]
+    elif total_amount is not None:
+        meta["paid_amount"] = max(0, total_amount - (meta["discount_amount"] or 0))
+
+    excluded = tuple(label for labels in amount_labels.values() for label in labels) + total_exclusions + ("合計", "合言十", "合言計")
     items = []
-    for line in lines:
+    consumed = set()
+    for index, line in enumerate(lines):
+        jan_match = re.search(r"(?<!\d)(\d{13})(?!\d)", line)
+        if not jan_match:
+            continue
+        name = ""
+        detail_lines = []
+        for next_index in range(index + 1, min(len(lines), index + 5)):
+            candidate = lines[next_index]
+            if re.search(r"(?<!\d)\d{13}(?!\d)", candidate):
+                break
+            if name and any(label.lower() in candidate.lower() for label in excluded):
+                break
+            detail_lines.append(candidate)
+            if not name and not any(label.lower() in candidate.lower() for label in excluded) and not re.fullmatch(r"[¥￥\\\d,.%x×個コ単\s]+", candidate, flags=re.I):
+                name = candidate
+                consumed.add(next_index)
+        joined = " ".join(detail_lines)
+        qty_match = re.search(r"(?:[x×]\s*(\d+(?:\.\d+)?)\s*(?:個|コ)?|(\d+(?:\.\d+)?)\s*(?:個|コ)|^(\d+(?:\.\d+)?)\s*[x×])", joined, flags=re.I)
+        quantity = next((float(x) for x in qty_match.groups() if x), 1.0) if qty_match else 1.0
+        unit_match = re.search(r"単\s*[¥￥\\]?\s*([\d,]+)", joined)
+        amounts = re.findall(r"[¥￥\\]\s*([\d,]+)|(?<!\d)([\d,]{3,})(?!\d)", joined)
+        amount_values = [receipt_number(a or b) for a, b in amounts if (a or b)]
+        total_price = amount_values[-1] if amount_values else None
+        tax_match = re.search(r"(8|10)\s*%", joined)
+        items.append({
+            "barcode": jan_match.group(1), "product_name_ja": name, "product_name_cn": "", "quantity": quantity,
+            "unit_price": receipt_number(unit_match.group(1)) if unit_match else ((total_price / quantity) if total_price is not None and quantity else None),
+            "total_price": total_price, "tax_rate": float(tax_match.group(1)) if tax_match else None,
+            "is_tax_free": 1 if "免税" in joined else 0, "category": "",
+        })
+        consumed.add(index)
+
+    for line_index, line in enumerate(lines):
+        if line_index in consumed:
+            continue
         if any(label.lower() in line.lower() for label in excluded):
             continue
         detailed = re.match(r"(.{2,80}?)\s+(\d+(?:\.\d+)?)\s*[x×]\s*[¥￥]?([\d,]+(?:\.\d+)?)\s+[¥￥]?([\d,]+(?:\.\d+)?)$", line, flags=re.I)
@@ -1840,10 +2020,11 @@ def parse_receipt_ocr(text):
             continue
         quantity = float(qty or 1)
         total_price = receipt_number(total)
+        tax_match = re.search(r"(8|10)\s*%", line)
         items.append({
             "barcode": "", "product_name_ja": name.strip(), "product_name_cn": "", "quantity": quantity,
             "unit_price": receipt_number(unit) if unit is not None else ((total_price / quantity) if total_price is not None and quantity else None),
-            "total_price": total_price, "tax_rate": None, "is_tax_free": 1 if "免税" in line else 0,
+            "total_price": total_price, "tax_rate": float(tax_match.group(1)) if tax_match else None, "is_tax_free": 1 if "免税" in line else 0,
             "category": "",
         })
     return meta, items
@@ -3300,8 +3481,19 @@ def receipts_page(q: str = "", purchased_date: str = "", uploaded_date: str = ""
 @app.post("/receipts/upload")
 def receipt_upload(file: UploadFile = File(...)):
     file_path = save_receipt_upload(file)
-    raw_text = extract_receipt_ocr(file_path)
+    preprocessed_image_path = os.path.splitext(file_path)[0] + "_ocr_preprocessed.png"
+    raw_text = extract_receipt_ocr(file_path, preprocessed_image_path)
     meta, items = parse_receipt_ocr(raw_text)
+    if not meta.get("purchased_at"):
+        filename_date = re.search(r"(20\d{2})(\d{2})(\d{2})", os.path.basename(file_path))
+        time_match = re.search(r"(?<!\d)(\d{1,2})[:：](\d{2})(?::(\d{2}))?", raw_text)
+        if filename_date:
+            y, m, d = filename_date.groups()
+            if time_match:
+                hh, mm, ss = time_match.groups()
+                meta["purchased_at"] = f"{y}-{m}-{d} {int(hh):02d}:{int(mm):02d}" + (f":{int(ss):02d}" if ss else "")
+            else:
+                meta["purchased_at"] = f"{y}-{m}-{d}"
     stamp = now_str()
     fields = [
         "purchased_at", "store_name", "store_branch", "cashier_name", "receipt_number", "payment_method",
@@ -3311,8 +3503,8 @@ def receipt_upload(file: UploadFile = File(...)):
     with db_connect() as conn:
         values = [meta.get(x) for x in fields]
         cur = conn.execute(
-            f"INSERT INTO receipts (file_path, uploaded_at, {', '.join(fields)}, raw_ocr_text, created_at, updated_at) VALUES ({', '.join(['?'] * (len(fields) + 5))})",
-            [file_path, stamp] + values + [raw_text, stamp, stamp],
+            f"INSERT INTO receipts (file_path, preprocessed_image_path, uploaded_at, {', '.join(fields)}, raw_ocr_text, created_at, updated_at) VALUES ({', '.join(['?'] * (len(fields) + 6))})",
+            [file_path, preprocessed_image_path, stamp] + values + [raw_text, stamp, stamp],
         )
         receipt_id = cur.lastrowid
         for item in items:
@@ -3356,10 +3548,13 @@ def receipt_edit_page(receipt_id: int, message: str = ""):
     ])
     amount_fields = [("小计", "subtotal_amount"), ("税额", "tax_amount"), ("免税金额", "tax_free_amount"), ("折扣", "discount_amount"), ("使用积分", "points_used"), ("获得积分", "points_earned"), ("积分余额", "points_balance"), ("付款金额", "paid_amount"), ("找零", "change_amount")]
     fields_html += "".join(receipt_input(label, name, receipt.get(name), "number") for label, name in amount_fields)
+    original_preview = f'<img src="/receipts/{receipt_id}/preview/original" style="max-width:100%;max-height:520px;border-radius:12px">'
+    processed_preview = f'<img src="/receipts/{receipt_id}/preview/preprocessed" style="max-width:100%;max-height:520px;border-radius:12px">' if receipt.get("preprocessed_image_path") else '<p class="small">无预处理图。</p>'
     body = f"""
 {f'<div class="ok">{h(message)}</div>' if message else ''}
 <div class="card"><h2>编辑小票 #{receipt_id}</h2><a class="btn btn2" href="/receipts/{receipt_id}/file" target="_blank">查看原文件</a></div>
 <form method="post" action="/receipts/{receipt_id}/edit">
+<div class="card"><h2>原图</h2>{original_preview}<h2 style="margin-top:16px">预处理图</h2>{processed_preview}</div>
 <div class="card">{fields_html}<label>OCR 原文</label><textarea name="raw_ocr_text">{h(receipt.get('raw_ocr_text') or '')}</textarea></div>
 <input type="hidden" name="item_count" value="{len(display_items)}">
 {''.join(rows)}
@@ -3402,6 +3597,14 @@ def receipt_file(receipt_id: int):
         raise HTTPException(status_code=404, detail="小票文件不存在")
     path = physical_path(receipt["file_path"])
     return FileResponse(path, filename=os.path.basename(path))
+
+@app.get("/receipts/{receipt_id}/preview/{kind}")
+def receipt_preview_file(receipt_id: int, kind: str):
+    receipt, _ = get_receipt(receipt_id)
+    key = "preprocessed_image_path" if kind == "preprocessed" else "file_path"
+    if not receipt or not path_exists(receipt.get(key)):
+        raise HTTPException(status_code=404, detail="小票图片不存在")
+    return FileResponse(physical_path(receipt[key]), media_type="image/png" if kind == "preprocessed" else None)
 
 @app.post("/delete_task/{task_id}")
 def delete_task(task_id: int):

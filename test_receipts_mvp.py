@@ -36,6 +36,9 @@ class ReceiptMvpTests(unittest.TestCase):
             task_cols = {x["name"] for x in conn.execute("PRAGMA table_info(tasks)")}
             tables = {x["name"] for x in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn("source_url", task_cols)
+        with web.db_connect() as conn:
+            receipt_cols = {x["name"] for x in conn.execute("PRAGMA table_info(receipts)")}
+        self.assertIn("preprocessed_image_path", receipt_cols)
         self.assertIn("receipts", tables)
         self.assertIn("receipt_items", tables)
 
@@ -54,6 +57,80 @@ Apple 2 x 120 240
         self.assertEqual(meta["receipt_number"], "A123")
         self.assertEqual(meta["change_amount"], 36)
         self.assertEqual(items[0]["product_name_ja"], "Apple")
+
+    def test_japanese_receipt_rules(self):
+        kiddy = """KIDDY LAND
+2026年6月19日 19:42:59
+POS No.000261
+4901234567890
+モンチッチ
+単720×9個 ¥6,480
+値引 65
+合計 \\6,415
+商品券釣無 ¥500
+クレカ/電子決済 ¥5,915"""
+        meta, items = web.parse_receipt_ocr(kiddy)
+        self.assertEqual(meta["store_name"].upper().replace(" ", ""), "KIDDYLAND")
+        self.assertEqual(meta["purchased_at"], "2026-06-19 19:42:59")
+        self.assertEqual(meta["receipt_number"], "000261")
+        self.assertEqual(meta["total_amount"], 6415)
+        self.assertEqual(meta["subtotal_amount"], 6415)
+        self.assertEqual(meta["paid_amount"], 5915)
+        self.assertEqual(meta["discount_amount"], 500)
+        self.assertIn(meta["payment_method"], ["電子決済", "クレカ"])
+        self.assertEqual(items[0]["barcode"], "4901234567890")
+        self.assertEqual(items[0]["product_name_ja"], "モンチッチ")
+        self.assertEqual(items[0]["quantity"], 9)
+
+        hands = """HANDS
+2026/06/19 19:26
+No:0002
+4901111111111
+文具セット
+1 x ¥2,000 ¥2,000 10%
+4902222222222
+収纳ケース
+1 x ￥3,940 ￥3,940 10%
+合計 ￥5,940
+その他PARCO券計 ￥500
+お支払い計 ￥5,440
+獲得ポイント 59
+利用可能ポイント 100
+今回ポイント対象額 5,940
+楽天ポイント"""
+        meta, items = web.parse_receipt_ocr(hands)
+        self.assertEqual(meta["store_name"].upper(), "HANDS")
+        self.assertEqual(meta["purchased_at"], "2026-06-19 19:26")
+        self.assertEqual(meta["total_amount"], 5940)
+        self.assertEqual(meta["subtotal_amount"], 5940)
+        self.assertEqual(meta["paid_amount"], 5440)
+        self.assertEqual(meta["discount_amount"], 500)
+        self.assertGreaterEqual(len([x for x in items if x["barcode"]]), 2)
+        self.assertIn("ポイント", hands)
+
+        noisy_meta, _ = web.parse_receipt_ocr("HANDS\n合言十 5,940\nその他PARCO券計 ¥500\nお支払い計 ¥5,440")
+        self.assertEqual(noisy_meta["total_amount"], 5940)
+        self.assertEqual(noisy_meta["paid_amount"], 5440)
+
+    def test_receipt_preprocess_debug_image(self):
+        source = os.path.join(self.tmp, "desk_receipt.jpg")
+        output = os.path.join(self.tmp, "desk_receipt_preprocessed.png")
+        canvas = Image.new("RGB", (1400, 1900), (92, 65, 45))
+        receipt = Image.new("RGB", (720, 1500), "white")
+        draw = ImageDraw.Draw(receipt)
+        font_path = r"C:\Windows\Fonts\arial.ttf"
+        font = ImageFont.truetype(font_path, 42) if os.path.exists(font_path) else ImageFont.load_default()
+        for index, line in enumerate(["KIDDY LAND", "2026/06/19 19:42", "4901234567890", "ITEM 9 x 720 6480", "TOTAL 6415"]):
+            draw.text((45, 80 + index * 180), line, fill="black", font=font)
+        receipt = receipt.rotate(4, expand=True, fillcolor="white")
+        canvas.paste(receipt, (280, 150))
+        canvas.save(source, quality=92)
+        result = web.receipt_preprocess_image(source, output)
+        self.assertEqual(result, output)
+        self.assertTrue(os.path.isfile(output))
+        with Image.open(output) as processed:
+            self.assertEqual(processed.mode, "L")
+            self.assertGreater(processed.width, 1000)
 
     def test_source_link_and_receipt_pages(self):
         online_id = web.create_task("线上图片", "图片", "url", "https://cdn.example/a.jpg", source_url="https://example/item")
@@ -96,6 +173,7 @@ Apple 2 x 120 240
         self.assertIsNotNone(row)
         self.assertTrue(os.path.isfile(row["file_path"]))
         self.assertIn("TEST", str(row["raw_ocr_text"] or "").upper())
+        self.assertTrue(os.path.isfile(row["preprocessed_image_path"]))
 
     def test_batch_image_names_and_saved_files(self):
         uploads = [UploadFile(filename=f"photo{i}.jpg", file=io.BytesIO(b"image")) for i in range(1, 5)]
