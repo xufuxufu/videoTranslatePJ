@@ -155,6 +155,19 @@ No:0002
         self.assertIn("Test Store", web.receipts_page(q="Apple").body.decode("utf-8"))
         self.assertIn("编辑小票", web.receipt_edit_page(rid).body.decode("utf-8"))
 
+    def test_mobile_home_and_upload_accepts(self):
+        home_html = web.home().body.decode("utf-8")
+        upload_html = web.easy_upload().body.decode("utf-8")
+        layout_html = web.html_layout("", "home")
+        self.assertIn('class="easy-grid home-easy-grid"', home_html)
+        self.assertIn('class="card home-status-card"', home_html)
+        self.assertIn('class="page-home-dashboard"', home_html)
+        self.assertIn("@media(max-width:768px)", layout_html)
+        self.assertIn('accept="image/*"', upload_html)
+        self.assertNotIn('accept="image/*,video/*"', upload_html)
+        self.assertNotIn("capture=", upload_html.lower())
+        self.assertIn("files.accept = isVideo ? 'video/*' : 'image/*'", layout_html)
+
     def test_upload_route_saves_ocr_text(self):
         image = Image.new("RGB", (1200, 300), "white")
         draw = ImageDraw.Draw(image)

@@ -2088,7 +2088,7 @@ def nav(active):
         f'<a class="tab {"active" if active==key else ""}" href="{url}">{label}</a>' for key,label,url in items
     ) + '</div>'
 
-def html_layout(body, active="home"):
+def html_layout(body, active="home", page_class=""):
     auto_refresh = '<meta http-equiv="refresh" content="8">' if (_worker_running and active == 'queue') else ''
     active_home = 'active' if active == 'home' else ''
     active_queue = 'active' if active == 'queue' else ''
@@ -2491,6 +2491,25 @@ html,body{{max-width:100%;overflow-x:hidden!important;}}
 .float-save-bar .delete-selected-btn{{background:#dc2626!important;}}
 @media(min-width:760px){{.float-save-bar{{left:50%!important;right:auto!important;transform:translateX(-50%)!important;width:min(520px, calc(100% - 32px))!important;bottom:24px!important;}}}}
 /* ===== end v8.3 ===== */
+
+/* ===== mobile home height compression ===== */
+@media(max-width:768px){{
+  body.page-home-dashboard .container{{padding:5px 7px 92px!important;}}
+  body.page-home-dashboard .topbar{{margin:1px 0 4px!important;}}
+  body.page-home-dashboard .topbar h1{{font-size:17px!important;line-height:1.15!important;}}
+  body.page-home-dashboard .logout-link{{font-size:12px!important;padding:4px 7px!important;}}
+  body.page-home-dashboard .home-status-card{{padding:6px 8px!important;margin:4px 0 6px!important;}}
+  body.page-home-dashboard .home-status-card .easy-status{{gap:4px!important;padding:1px 0!important;}}
+  body.page-home-dashboard .home-status-card .easy-status span{{font-size:11px!important;padding:3px 6px!important;}}
+  body.page-home-dashboard .home-status-card .small{{font-size:11px!important;line-height:1.2!important;margin:3px 0 0!important;}}
+  body.page-home-dashboard .home-easy-grid{{grid-template-columns:1fr!important;gap:5px!important;}}
+  body.page-home-dashboard .home-easy-grid .easy-card{{padding:8px 9px!important;border-radius:14px!important;}}
+  body.page-home-dashboard .home-easy-grid .easy-card h2{{font-size:17px!important;line-height:1.15!important;margin:0 0 2px!important;}}
+  body.page-home-dashboard .home-easy-grid .easy-card p{{font-size:12px!important;line-height:1.25!important;margin:2px 0 4px!important;}}
+  body.page-home-dashboard .home-easy-grid .easy-tip{{font-size:11px!important;line-height:1.25!important;padding:5px 6px!important;margin:3px 0 4px!important;border-radius:9px!important;}}
+  body.page-home-dashboard .home-easy-grid .easy-big-btn{{font-size:14px!important;line-height:1.2!important;padding:8px 10px!important;margin-top:2px!important;border-radius:11px!important;}}
+}}
+/* ===== end mobile home height compression ===== */
 </style>
 <script>
 function isIOS(){{return /iPhone|iPad|iPod/i.test(navigator.userAgent);}}
@@ -2771,7 +2790,7 @@ function lockEasySubmit(form){{
 }}
 
 </script>
-</head><body><div class="container"><div class="topbar"><h1>图片视频自动处理</h1><a class="logout-link" href="/logout">退出登录</a></div>{nav(active)}{body}<div class="bottom-nav">
+</head><body class="page-{h(page_class or active)}"><div class="container"><div class="topbar"><h1>图片视频自动处理</h1><a class="logout-link" href="/logout">退出登录</a></div>{nav(active)}{body}<div class="bottom-nav">
   <a class="{active_home}" href="/">🏠<br>首页</a>
   <a class="{active_queue}" href="/queue">🔄<br>处理中</a>
   <a class="{active_history}" href="/history">🕘<br>历史</a>
@@ -3060,7 +3079,7 @@ def home():
     recent = query_tasks(limit=4)
     recent_html = "".join(render_task_item(t, checkbox=False) for t in recent) or '<p class="small">暂无任务。</p>'
     body = f"""
-<div class="card">
+<div class="card home-status-card">
   <div class="easy-status">
     <span>等待中 {counts['等待中']}</span>
     <span>处理中 {counts['处理中']}</span>
@@ -3070,7 +3089,7 @@ def home():
   <p class="small"><b>{h(_last_run.get('status'))}</b> {h(_last_run.get('time'))}　{h(_last_run.get('message') or '')}</p>
 </div>
 
-<div class="easy-grid">
+<div class="easy-grid home-easy-grid">
   <div class="easy-card image">
     <h2>📷 商品图片</h2>
     <p>乐天、Yahoo、PLAZA、Lemon8、Instagram图片帖、图片直链。</p>
@@ -3108,7 +3127,7 @@ def home():
   {recent_html}
 </div>
 """
-    return HTMLResponse(html_layout(body, "home"))
+    return HTMLResponse(html_layout(body, "home", "home-dashboard"))
 
 
 
