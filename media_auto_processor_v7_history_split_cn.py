@@ -177,6 +177,7 @@ VIDEO_WATERMARK_OPACITY = 0.65
 VIDEO_WATERMARK_SHADOW_OPACITY = 0.48
 VIDEO_WATERMARK_SHADOW_X = 2
 VIDEO_WATERMARK_SHADOW_Y = 2
+VIDEO_WATERMARK_EXTRA_SAFE_MARGIN = 16
 # 水印默认在底部上方 18% / 28% 两档，避免被平台按钮遮挡
 VIDEO_WATERMARK_POSITION_Y_LOW = 0.18
 VIDEO_WATERMARK_POSITION_Y_HIGH = 0.28
@@ -197,6 +198,7 @@ IMAGE_WATERMARK_OPACITY_MIN = 150     # 越小越淡，建议 65~90
 IMAGE_WATERMARK_OPACITY_MAX = 180    # 越大越明显，建议 100~135
 IMAGE_WATERMARK_ANGLE_RANGE = 8      # 随机倾斜角度：-8° ~ +8°
 IMAGE_WATERMARK_EDGE_MARGIN_RATIO = 0.045
+IMAGE_WATERMARK_EXTRA_SAFE_MARGIN = 16
 
 # 图片水印防盗图位置策略
 # True：水印尽量放到画面中间 2/3 区域，降低被裁掉/被盗用概率
@@ -1074,6 +1076,8 @@ def yt_dlp_cookie_browser_candidates():
     """返回 yt-dlp cookies-from-browser 的尝试顺序。
     为空字符串表示不使用 cookies；后面会自动尝试 Edge/Chrome。
     """
+    if "IG_COOKIE_FILE" in os.environ:
+        return [""]
     candidates = [""]
     preferred = str(YT_DLP_COOKIES_FROM_BROWSER or "").strip()
     if preferred and preferred not in candidates:
@@ -1085,23 +1089,69 @@ def yt_dlp_cookie_browser_candidates():
     return candidates
 
 
-def add_yt_dlp_cookie_args(cmd, cookie_browser):
+def instagram_cookie_file_args():
+    configured = "IG_COOKIE_FILE" in os.environ
+    cookie_file = str(os.getenv("IG_COOKIE_FILE") or "").strip()
+    usable = bool(cookie_file and os.path.isfile(cookie_file))
+    logging.info("Instagram using_cookie_file=%s", str(usable).lower())
+    if configured and not usable:
+        logging.warning("Instagram IG_COOKIE_FILE不存在或不是文件：%s；将不读取Edge/Chrome cookies数据库。", cookie_file or "<empty>")
+    return configured, cookie_file, usable
+
+
+def add_yt_dlp_cookie_args(cmd, cookie_browser, instagram=False):
+    if instagram:
+        _, cookie_file, usable = instagram_cookie_file_args()
+        if usable:
+            return cmd[:-1] + ["--cookies", cookie_file, cmd[-1]] if cmd else ["--cookies", cookie_file]
     if cookie_browser:
         return cmd + ["--cookies-from-browser", cookie_browser]
     return cmd
 
 
+def _is_instagram_page_host(host):
+    value = str(host or "").split(":", 1)[0].lower().strip(".")
+    return value == "instagram.com" or value.endswith(".instagram.com")
+
+
+def is_instagram_cdn_url(url):
+    host = urlsplit(str(url or "")).netloc.lower()
+    return "cdninstagram.com" in host or "fbcdn.net" in host or "scontent-" in host
+
+
+def is_direct_media_url(url):
+    try:
+        path = unquote(urlsplit(str(url or "")).path or "").lower()
+    except Exception:
+        return False
+    return bool(re.search(r"\.(?:jpe?g|png|webp|mp4|mov)(?:$|/)", path))
+
+
 def is_instagram_url(url):
-    return "instagram.com" in str(url or "").lower()
+    try:
+        return _is_instagram_page_host(urlsplit(str(url or "")).netloc)
+    except Exception:
+        return False
+
+
+def normalize_instagram_url(url):
+    value = str(url or "").strip()
+    if not value:
+        return value
+    try:
+        parts = urlsplit(value)
+        if not _is_instagram_page_host(parts.netloc):
+            return value
+        match = re.match(r"^/(p|reel|reels|tv)/([^/?#]+)", parts.path, flags=re.I)
+        if not match:
+            return urlunsplit((parts.scheme or "https", parts.netloc, parts.path, "", ""))
+        kind, shortcode = match.groups()
+        return f"https://www.instagram.com/{kind.lower()}/{shortcode}/"
+    except Exception:
+        return value
 
 def clean_instagram_url(url):
-    value = str(url or "").strip()
-    if not is_instagram_url(value):
-        return value
-    parts = urlsplit(value)
-    keep = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-            if k.lower() not in {"igsh", "igshid", "utm_source", "utm_medium", "utm_campaign"}]
-    return urlunsplit((parts.scheme or "https", parts.netloc, parts.path, urlencode(keep), ""))
+    return normalize_instagram_url(url)
 
 def instagram_error_hint(error):
     text = str(error or "")
@@ -1125,7 +1175,7 @@ def fetch_video_metadata(url, task_dir):
     browsers = yt_dlp_cookie_browser_candidates() if is_instagram_url(url) else [str(YT_DLP_COOKIES_FROM_BROWSER or "").strip()]
     for browser in browsers:
         try:
-            cmd = add_yt_dlp_cookie_args(base_cmd, browser)
+            cmd = add_yt_dlp_cookie_args(base_cmd, browser, instagram=is_instagram_url(url))
             if browser:
                 logging.info("尝试使用浏览器 cookies 获取视频信息：%s", browser)
             if is_instagram_url(url):
@@ -1155,6 +1205,8 @@ def fetch_video_metadata(url, task_dir):
 
 def download_video(url, output_path):
     """下载视频。Instagram 普通下载失败时，自动尝试 Edge/Chrome 登录 cookies。"""
+    if is_direct_media_url(url):
+        return download_direct_media(url, output_path, expected_kind="视频")
     url = clean_instagram_url(url)
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
@@ -1176,7 +1228,7 @@ def download_video(url, output_path):
                 except Exception:
                     pass
         try:
-            cmd = add_yt_dlp_cookie_args(base_cmd, browser)
+            cmd = add_yt_dlp_cookie_args(base_cmd, browser, instagram=is_instagram_url(url))
             if browser:
                 logging.info("尝试使用浏览器 cookies 下载视频：%s", browser)
             if is_instagram_url(url):
@@ -1204,6 +1256,11 @@ def copy_local_video(src, output_path):
     shutil.copy2(src, output_path)
 
 
+def watermark_draw_text(text):
+    value = str(text or "")
+    return f"　{value}　" if value else ""
+
+
 def build_vf_filter(watermark_text, ratio_label="9比16"):
     """生成视频滤镜。ratio_label 支持：9比16 / 3比4。"""
     ratio_map = {label: (w, h) for label, w, h in VIDEO_RATIOS}
@@ -1222,18 +1279,20 @@ def build_vf_filter(watermark_text, ratio_label="9比16"):
     if not watermark_text:
         return base_filter
 
-    safe_text = watermark_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    draw_text = watermark_draw_text(watermark_text)
+    safe_text = draw_text.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
     font_path_ffmpeg = FONT_PATH.replace("\\", "/")
     font_path_ffmpeg = font_path_ffmpeg.replace(":", "\\:", 1)
 
     y_low = VIDEO_WATERMARK_POSITION_Y_LOW
     y_high = VIDEO_WATERMARK_POSITION_Y_HIGH
+    edge = VIDEO_WATERMARK_EXTRA_SAFE_MARGIN
     positions = [
-        {"x": "28", "y": f"h-(h*{y_low})"},
-        {"x": "(w-tw)/2", "y": f"h-(h*{y_low})"},
-        {"x": "w-tw-28", "y": f"h-(h*{y_low})"},
-        {"x": "36", "y": f"h-(h*{y_high})"},
-        {"x": "w-tw-36", "y": f"h-(h*{y_high})"},
+        {"x": str(28 + edge), "y": f"h-(h*{y_low})-{edge}"},
+        {"x": "(w-tw)/2", "y": f"h-(h*{y_low})-{edge}"},
+        {"x": f"w-tw-{28 + edge}", "y": f"h-(h*{y_low})-{edge}"},
+        {"x": str(36 + edge), "y": f"h-(h*{y_high})-{edge}"},
+        {"x": f"w-tw-{36 + edge}", "y": f"h-(h*{y_high})-{edge}"},
     ]
     pos = random.choice(positions)
     wm_filter = (
@@ -1344,16 +1403,50 @@ def filename_from_url(url):
 
 def is_direct_image_url(url):
     path = urlparse(url or "").path.lower()
-    return any(path.endswith(ext) for ext in IMAGE_EXTS)
+    return is_direct_media_url(url) and any(path.endswith(ext) for ext in IMAGE_EXTS)
 
 
 def request_headers(url):
     parsed = urlparse(url)
+    referer = "https://www.instagram.com/" if is_instagram_cdn_url(url) else (f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else "https://www.google.com/")
     return {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-        "Referer": f"{parsed.scheme}://{parsed.netloc}/" if parsed.scheme and parsed.netloc else "https://www.google.com/",
+        "Referer": referer,
     }
+
+
+def download_direct_media(url, output_path, expected_kind=""):
+    headers = request_headers(url)
+    path = urlsplit(str(url or "")).path.lower()
+    video_hint = expected_kind == "视频" or any(path.endswith(ext) for ext in VIDEO_EXTS)
+    headers["Accept"] = "video/*,*/*;q=0.8" if video_hint else "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
+    logging.info("Instagram media download media_type=%s url=%s queued=True", "video" if video_hint else "image", str(url)[:80])
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=60) as res:
+            if is_instagram_cdn_url(url) and res.status_code in {403, 404}:
+                logging.error("Instagram media download failed status=%s url=%s error=CDN直链可能过期", res.status_code, str(url)[:80])
+                raise RuntimeError("Instagram CDN直链可能过期，请提供帖子链接或重新复制直链")
+            res.raise_for_status()
+            ctype = str(res.headers.get("Content-Type") or "").lower()
+            if not (ctype.startswith("image/") or ctype.startswith("video/") or is_direct_media_url(url)):
+                raise RuntimeError(f"链接不是图片/视频直链，Content-Type={ctype}")
+            with open(output_path, "wb") as f:
+                for chunk in res.iter_content(chunk_size=1024 * 128):
+                    if chunk:
+                        f.write(chunk)
+    except RuntimeError:
+        raise
+    except requests.HTTPError as exc:
+        status = getattr(exc.response, "status_code", 0)
+        logging.error("Instagram media download failed status=%s url=%s error=%s", status, str(url)[:80], exc)
+        if is_instagram_cdn_url(url) and status in {403, 404}:
+            raise RuntimeError("Instagram CDN直链可能过期，请提供帖子链接或重新复制直链") from exc
+        raise
+    if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
+        raise RuntimeError("直链下载失败或文件为空")
+    logging.info("Instagram media download downloaded_media_count=1 status=success url=%s", str(url)[:80])
+    return output_path
 
 
 def _clean_extracted_image_url(page_url, value):
@@ -1370,6 +1463,26 @@ def _image_url_dedup_key(url):
     if any(path.endswith(ext) for ext in IMAGE_EXTS):
         return (parsed.netloc.lower(), path)
     return (parsed.netloc.lower(), path, parsed.query)
+
+
+def extract_instagram_media_urls_from_html(html):
+    decoded = str(html or "")
+    for _ in range(3):
+        decoded = decoded.replace("\\/", "/").replace('\\"', '"').replace("\\u0026", "&")
+    candidates = re.findall(r'"(?:display_url|thumbnail_src|video_url)"\s*:\s*"([^"]+)"', decoded, flags=re.I)
+    candidates += re.findall(r'<meta[^>]+(?:property|name)=["\'](?:og:image|og:video|twitter:image)["\'][^>]+content=["\']([^"\']+)', decoded, flags=re.I)
+    candidates += re.findall(r'https?://[^"\'<>\s]+\.(?:jpe?g|png|webp|mp4|mov)(?:\?[^"\'<>\s]*)?', decoded, flags=re.I)
+    found = []
+    seen = set()
+    for value in candidates:
+        candidate = unescape(value).replace("\\/", "/").replace("\\u0026", "&")
+        if not is_direct_media_url(candidate):
+            continue
+        key = candidate
+        if key not in seen:
+            seen.add(key)
+            found.append(candidate)
+    return found
 
 
 def extract_image_urls_from_html(page_url, html, limit=30):
@@ -1466,18 +1579,7 @@ def extract_image_urls_from_page(page_url, limit=30):
 
 
 def download_direct_image(url, output_path):
-    headers = request_headers(url)
-    with requests.get(url, headers=headers, stream=True, timeout=30) as res:
-        res.raise_for_status()
-        ctype = res.headers.get("Content-Type", "").lower()
-        if "image" not in ctype and not is_direct_image_url(url):
-            raise RuntimeError(f"链接不是图片直链，Content-Type={ctype}")
-        with open(output_path, "wb") as f:
-            for chunk in res.iter_content(chunk_size=1024 * 128):
-                if chunk:
-                    f.write(chunk)
-    if not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
-        raise RuntimeError("图片下载失败或文件为空")
+    return download_direct_media(url, output_path, expected_kind="图片")
 
 
 def download_image_from_page(page_url, output_path):
@@ -1493,15 +1595,16 @@ def download_image_from_page(page_url, output_path):
 
 
 def download_instagram_image_with_ytdlp(url, output_path, task_dir):
-    url = clean_instagram_url(url)
+    original_url = str(url or "").strip()
+    url = normalize_instagram_url(original_url)
     tmp_dir = os.path.join(task_dir, "ig_download")
     os.makedirs(tmp_dir, exist_ok=True)
-
-    qs = parse_qs(urlparse(url).query)
     try:
-        img_index = int(qs.get("img_index", ["0"])[0] or 0)
-    except Exception:
-        img_index = 0
+        version_proc = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        yt_dlp_version = (version_proc.stdout or version_proc.stderr or "unknown").strip()
+    except Exception as exc:
+        yt_dlp_version = f"unknown ({exc})"
+    logging.info("Instagram original_url=%s normalized_url=%s yt_dlp_version=%s", original_url, url, yt_dlp_version)
 
     def clean_tmp():
         for root, _, files in os.walk(tmp_dir):
@@ -1529,18 +1632,28 @@ def download_instagram_image_with_ytdlp(url, output_path, task_dir):
             sys.executable, "-m", "yt_dlp",
             "--skip-unavailable-fragments",
             "--no-abort-on-unavailable-fragment",
+            "--yes-playlist",
+            "--retries", "3",
+            "--fragment-retries", "3",
+            "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
             "-o", os.path.join(tmp_dir, "source_%(playlist_index)03d_%(id)s.%(ext)s"),
         ]
-        browser = cookie_browser or YT_DLP_COOKIES_FROM_BROWSER
+        configured, cookie_file, usable = instagram_cookie_file_args()
+        if usable:
+            cmd += ["--cookies", cookie_file]
+            logging.info("Instagram yt-dlp cookies=file:%s", cookie_file)
+            return cmd
+        browser = "" if configured else (cookie_browser or YT_DLP_COOKIES_FROM_BROWSER)
         if browser:
             cmd += ["--cookies-from-browser", browser]
+            logging.info("Instagram yt-dlp cookies=browser:%s", browser)
+        else:
+            logging.info("Instagram yt-dlp cookies=none")
         return cmd
 
     def try_ytdlp(cookie_browser=""):
         attempts = []
         base = make_base_cmd(cookie_browser)
-        if img_index > 0:
-            attempts.append(base + ["--playlist-items", str(img_index), url])
         attempts.append(base + [url])
         attempts.append(base + ["--write-thumbnail", "--skip-download", "--convert-thumbnails", "jpg", url])
 
@@ -1555,12 +1668,9 @@ def download_instagram_image_with_ytdlp(url, output_path, task_dir):
 
             candidates = collect_images()
             if candidates:
-                if img_index > 0 and len(candidates) >= img_index and i != 1:
-                    chosen = candidates[img_index - 1]
-                else:
-                    chosen = max(candidates, key=lambda x: os.path.getsize(x))
+                chosen = candidates[0]
                 shutil.copy2(chosen, output_path)
-                logging.info("Instagram 图片下载成功：%s", chosen)
+                logging.info("Instagram detected_media_count=%s downloaded_media_count=%s error_detail= 图片下载成功：%s", len(candidates), len(candidates), chosen)
                 return True, ""
         return False, last
 
@@ -1575,10 +1685,11 @@ def download_instagram_image_with_ytdlp(url, output_path, task_dir):
             res = requests.get(url, headers=headers, timeout=30)
             res.raise_for_status()
             html = res.text[:1200000]
-            img_url = extract_image_url_from_html(url, html)
+            media_urls = extract_instagram_media_urls_from_html(html)
+            img_url = next((value for value in media_urls if any(urlsplit(value).path.lower().endswith(ext) for ext in IMAGE_EXTS)), "")
             if not img_url:
-                return False, "Instagram 页面里没有识别到 og:image"
-            logging.info("Instagram 网页 og:image 兜底识别成功：%s", img_url)
+                return False, "Instagram 页面里没有识别到 display_url/thumbnail_src/sidecar 图片"
+            logging.info("Instagram 网页备用解析成功：detected_media_count=%s downloaded_media_count=1 url=%s", len(media_urls), img_url)
             download_direct_image(img_url, output_path)
             return True, ""
         except Exception as e:
@@ -1588,7 +1699,7 @@ def download_instagram_image_with_ytdlp(url, output_path, task_dir):
     if ok:
         return
 
-    if AUTO_TRY_BROWSER_COOKIES_FOR_INSTAGRAM and not YT_DLP_COOKIES_FROM_BROWSER:
+    if "IG_COOKIE_FILE" not in os.environ and AUTO_TRY_BROWSER_COOKIES_FOR_INSTAGRAM and not YT_DLP_COOKIES_FROM_BROWSER:
         for browser in AUTO_COOKIE_BROWSERS:
             logging.info("Instagram 普通下载为 0 items，尝试使用浏览器 cookies：%s", browser)
             ok, err = try_ytdlp(browser)
@@ -1600,8 +1711,13 @@ def download_instagram_image_with_ytdlp(url, output_path, task_dir):
     if ok:
         return
 
+    logging.error(
+        "Instagram original_url=%s normalized_url=%s detected_media_count=0 downloaded_media_count=0 yt_dlp_version=%s error_detail=yt-dlp:%s; fallback:%s",
+        original_url, url, yt_dlp_version, last_error, og_err,
+    )
     raise RuntimeError(
-        "Instagram 没有下载到图片文件。建议：1）更新 yt-dlp：python -m pip install -U yt-dlp；"
+        "Instagram 未返回完整carousel图片，建议配置IG_COOKIE_FILE cookies.txt后重试。"
+        " Instagram 没有下载到图片文件。建议：1）更新 yt-dlp：python -m pip install -U yt-dlp；"
         f"2）{instagram_error_hint(last_error)} 3）也可以直接把图片保存到 上传图片 文件夹让程序加水印。"
         f"最后错误：yt-dlp={last_error}; og_image={og_err}"
     )
@@ -1743,7 +1859,7 @@ def choose_watermark_style_and_position(img, text, font, forbidden_boxes=None):
     """
     forbidden_boxes = forbidden_boxes or []
     tw, th = get_text_bbox(text, font)
-    margin = max(24, int(min(img.width, img.height) * IMAGE_WATERMARK_EDGE_MARGIN_RATIO))
+    margin = max(24, int(min(img.width, img.height) * IMAGE_WATERMARK_EDGE_MARGIN_RATIO)) + IMAGE_WATERMARK_EXTRA_SAFE_MARGIN
 
     # 横纵各分 5 份，取第 2 和第 4 区域
     xs = [
@@ -1902,9 +2018,10 @@ def draw_smart_watermark(img, text):
         return img
 
     img = img.convert("RGBA")
+    draw_text = watermark_draw_text(text)
     font_size, stroke_width, shadow_offset = get_image_watermark_metrics(img.width, img.height)
     font = load_font(font_size)
-    tw, th = get_text_bbox(text, font)
+    tw, th = get_text_bbox(draw_text, font)
     count = max(1, int(IMAGE_WATERMARK_COUNT))
 
     wm_layer = Image.new("RGBA", img.size, (255, 255, 255, 0))
@@ -1913,7 +2030,7 @@ def draw_smart_watermark(img, text):
     for i in range(count):
         if SMART_IMAGE_WATERMARK:
             x, y, text_color, stroke_color, shadow_color, angle = choose_watermark_style_and_position(
-                img.convert("RGB"), text, font, forbidden_boxes=forbidden_boxes
+                img.convert("RGB"), draw_text, font, forbidden_boxes=forbidden_boxes
             )
         else:
             x = (img.width - tw) // 2
@@ -1932,7 +2049,7 @@ def draw_smart_watermark(img, text):
         if angle == 0:
             d = ImageDraw.Draw(wm_layer)
             _draw_text_with_soft_outline(
-                d, (x, y), text, font, text_color, stroke_color, shadow_color,
+                d, (x, y), draw_text, font, text_color, stroke_color, shadow_color,
                 stroke_width, shadow_offset
             )
             forbidden_boxes.append((x - 40, y - 40, x + tw + 40, y + th + 40))
@@ -1941,12 +2058,13 @@ def draw_smart_watermark(img, text):
             tmp = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (255, 255, 255, 0))
             d = ImageDraw.Draw(tmp)
             _draw_text_with_soft_outline(
-                d, (pad, pad), text, font, text_color, stroke_color, shadow_color,
+                d, (pad, pad), draw_text, font, text_color, stroke_color, shadow_color,
                 stroke_width, shadow_offset
             )
             tmp = tmp.rotate(angle, expand=True, resample=Image.Resampling.BICUBIC)
-            px = max(0, min(img.width - tmp.width, int(x - pad)))
-            py = max(0, min(img.height - tmp.height, int(y - pad)))
+            safe = IMAGE_WATERMARK_EXTRA_SAFE_MARGIN
+            px = max(safe, min(img.width - tmp.width - safe, int(x - pad)))
+            py = max(safe, min(img.height - tmp.height - safe, int(y - pad)))
             wm_layer.alpha_composite(tmp, (px, py))
             forbidden_boxes.append((px - 40, py - 40, px + tmp.width + 40, py + tmp.height + 40))
 
@@ -1984,14 +2102,15 @@ def draw_fixed_selfie_watermark(img, text):
         return img.convert("RGB")
 
     base = img.convert("RGBA")
+    draw_text = watermark_draw_text(text)
     font_size = get_fixed_selfie_watermark_font_size(text)
     font = load_fixed_selfie_watermark_font(text, font_size)
-    tw, th = get_text_bbox(text, font)
+    tw, th = get_text_bbox(draw_text, font)
 
     pad = max(12, int(font_size * 0.35))
     text_layer = Image.new("RGBA", (tw + pad * 2, th + pad * 2), (255, 255, 255, 0))
     draw = ImageDraw.Draw(text_layer)
-    draw.text((pad, pad), text, font=font, fill=(255, 255, 255, 255))
+    draw.text((pad, pad), draw_text, font=font, fill=(255, 255, 255, 255))
     rotated = text_layer.rotate(SELFIE_WATERMARK_ANGLE, expand=True, resample=Image.Resampling.BICUBIC)
 
     positions = [
@@ -2002,8 +2121,9 @@ def draw_fixed_selfie_watermark(img, text):
         ),
     ]
     for x, y in positions:
-        x = max(0, min(base.width - rotated.width, x))
-        y = max(0, min(base.height - rotated.height, y))
+        safe = IMAGE_WATERMARK_EXTRA_SAFE_MARGIN
+        x = max(safe, min(base.width - rotated.width - safe, x))
+        y = max(safe, min(base.height - rotated.height - safe, y))
         base.alpha_composite(rotated, (x, y))
     return base.convert("RGB")
 
@@ -2255,6 +2375,10 @@ def process_video_row(ws, row, header_map, seq_counter, url=None, local_path="",
         set_cell(ws, row, header_map, "出处平台", "Local")
         set_cell(ws, row, header_map, "下载方式", "local-copy")
         title = os.path.splitext(os.path.basename(local_path))[0]
+    elif is_direct_media_url(url):
+        set_cell(ws, row, header_map, "出处平台", "Instagram CDN" if is_instagram_cdn_url(url) else "Direct URL")
+        set_cell(ws, row, header_map, "下载方式", "direct-http")
+        title = filename_from_url(url)
     else:
         set_cell(ws, row, header_map, "出处平台", get_cell(ws, row, header_map, "出处平台") or detect_platform(url))
         info, _ = fetch_video_metadata(url, task_info_dir)

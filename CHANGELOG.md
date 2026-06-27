@@ -1,5 +1,31 @@
 # CHANGELOG
 
+## 2026-06-23 Instagram carousel API fallback
+
+- 当 yt-dlp 已识别 carousel 数量但图片 entry 为 `null` 或缺少图片URL时，使用 `IG_COOKIE_FILE` 请求 Instagram GraphQL，并回退到 `/api/v1/media/{media_id}/info/`。
+- API解析兼容 `xdt_shortcode_media`、`shortcode_media`、sidecar、`carousel_media`、`image_versions2`、`display_url` 与视频字段；按原始索引合并 API 图片和 yt-dlp 视频，不使用视频封面冒充图片。
+- 新增 API endpoint/status/response keys、图片/视频数量、合并数量与逐项来源日志。
+
+## 2026-06-23 Instagram cookie 文件 / 原始调试导出
+
+- 新增 `IG_COOKIE_FILE` 优先支持；有效时 yt-dlp 使用 `--cookies` 且不再读取 Edge/Chrome cookies 数据库，无效路径会输出明确告警与 `using_cookie_file=false`。
+- Instagram 下载失败、媒体数少于预期或只返回视频时，写出 `debug/ig/{shortcode}_ytdlp.json`、`{shortcode}_page.html`、`{shortcode}_media_candidates.json`，并在日志显示完整路径和 cookies.txt 建议。
+- HTML fallback 仅在媒体更多时替换候选，避免空 fallback 覆盖 yt-dlp 已取得的媒体。
+
+## 2026-06-23 Instagram 真实诊断 / 水印安全留白
+
+- 真实诊断确认无 cookies 的 yt-dlp 仅返回2个视频，Edge/Chrome cookies 数据库被占用，Instagram HTML/API 为错误页且不含6张图片数据。
+- 修复 yt-dlp `ext=mp4` 被误分类为图片；Web 提取会自动尝试配置文件、Edge/Chrome cookies，并始终执行 HTML fallback 后选择更完整结果。
+- 图片/视频水印绘制文本增加全角空格，同时增加16px硬安全边距；不影响无水印、字幕和输出尺寸。
+
+## 2026-06-22 Instagram carousel / CDN 直链
+
+- Instagram `/p/`、`/reel/`、`/reels/`、`/tv/` 分享链接统一移除 `img_index` 和全部分享 query，carousel 始终从主帖解析。
+- yt-dlp JSON 与页面内嵌 sidecar 数据改为递归提取全部图片/视频 URL，不再按固定张数或当前 `img_index` 截断。
+- Instagram CDN 图片/视频直链改为保留完整 query 直接下载；403/404 返回明确的直链过期提示。
+- 修复 carousel 图片仅因 path 相同而被误判重复：优先按 `media_id`，无 ID 时按完整 URL（含 query）去重。
+- 增加逐媒体 index、类型、来源字段、入队/跳过原因、重复来源及最终提取/下载统计日志。
+
 ## 2026-06-20 手机上传入口与首页高度
 
 - 确认自拍图入口固定使用 `accept="image/*"`，自拍视频切换为 `accept="video/*"`，不使用 `capture` 或混合 accept。

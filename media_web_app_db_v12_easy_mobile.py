@@ -35,7 +35,7 @@ import logging
 from html import unescape
 from datetime import datetime
 from typing import List
-from urllib.parse import urlparse, quote
+from urllib.parse import urlparse, quote, unquote, urlsplit, urlunsplit
 
 
 # ===== relative path helper v2 =====
@@ -449,11 +449,34 @@ def split_share_blocks(text_value: str):
     return items
 
 
+def _is_instagram_page_host(host):
+    value = str(host or "").split(":", 1)[0].lower().strip(".")
+    return value == "instagram.com" or value.endswith(".instagram.com")
+
+
+def is_direct_media_url(url: str):
+    try:
+        parsed = urlsplit(str(url or "").strip())
+    except Exception:
+        return False
+    path = unquote(parsed.path or "").lower()
+    return bool(re.search(r"\.(?:jpe?g|png|webp|mp4|mov)(?:$|/)", path))
+
+
 def is_instagram_post_url(url: str):
-    s = str(url or "")
-    return ("instagram.com/p/" in s) or ("instagram.com/reel/" not in s and "instagram.com" in s and "/p/" in s)
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except Exception:
+        return False
+    return _is_instagram_page_host(parts.netloc) and bool(re.match(r"^/p/[^/?#]+/?$", parts.path, flags=re.I))
 
 _INSTAGRAM_TITLE_CACHE = {}
+_INSTAGRAM_MEDIA_KIND_CACHE = {}
+IG_DEBUG_DIR = PROJECT_ROOT / "debug" / "ig"
+IG_INCOMPLETE_HINT = "Instagram 未返回完整carousel图片，建议配置IG_COOKIE_FILE cookies.txt后重试。"
+IG_HIDDEN_IMAGE_HINT = "Instagram已返回carousel结构但隐藏图片URL，需更新API fallback或手动下载图片。"
+INSTAGRAM_WEB_APP_ID = "936619743392459"
+INSTAGRAM_GRAPHQL_QUERY_HASH = "2b0673e0dc4580674a88d426fe00ea90"
 
 def instagram_shortcode_title(url: str):
     match = re.search(r"instagram\.com/p/([^/?#]+)", str(url or ""), flags=re.I)
@@ -477,32 +500,426 @@ def instagram_caption_title(value: str):
     return re.sub(r"\s+", " ", first_line).strip()[:80]
 
 
-def strip_instagram_img_index(url: str):
-    """Remove img_index from an Instagram URL while keeping other query params."""
-    s = str(url or "").strip()
-    if not s:
-        return s
+def normalize_instagram_url(url: str):
+    """把 Instagram 帖子/视频分享链接归一化为不带 query 的主链接。"""
+    value = str(url or "").strip()
+    if not value:
+        return value
     try:
-        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
-        parts = urlsplit(s)
-        q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in {"img_index", "igsh", "igshid", "utm_source", "utm_medium", "utm_campaign"}]
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q, doseq=True), parts.fragment)).rstrip("?")
+        parts = urlsplit(value)
+        if not _is_instagram_page_host(parts.netloc):
+            return value
+        match = re.match(r"^/(p|reel|reels|tv)/([^/?#]+)", parts.path, flags=re.I)
+        if not match:
+            return urlunsplit((parts.scheme or "https", parts.netloc, parts.path, "", ""))
+        kind, shortcode = match.groups()
+        return f"https://www.instagram.com/{kind.lower()}/{shortcode}/"
     except Exception:
-        base = re.sub(r"([?&])img_index=\d+&?", r"\1", s)
-        return base.replace("?&", "?").rstrip("?&")
+        return value
+
+
+def strip_instagram_img_index(url: str):
+    return normalize_instagram_url(url)
 
 def clean_instagram_tracking_url(url: str):
-    s = str(url or "").strip()
-    if "instagram.com" not in s.lower():
-        return s
+    return normalize_instagram_url(url)
+
+
+def _clean_instagram_media_url(value):
+    return unescape(str(value or "")).replace("\\/", "/").replace("\\u0026", "&").strip()
+
+
+def _instagram_media_dedup_key(url, media_id=""):
+    if str(media_id or "").strip():
+        return ("media_id", str(media_id).strip())
+    return ("full_url", _clean_instagram_media_url(url))
+
+
+def _nested_first(value, *path):
+    current = value
+    for key in path:
+        if isinstance(key, int):
+            if not isinstance(current, list) or len(current) <= key:
+                return ""
+            current = current[key]
+        elif not isinstance(current, dict):
+            return ""
+        else:
+            current = current.get(key)
+    return current
+
+
+def _instagram_media_nodes(data):
+    groups = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            sidecar = value.get("edge_sidecar_to_children")
+            if isinstance(sidecar, dict) and isinstance(sidecar.get("edges"), list):
+                groups.append((100, "sidecar", [edge.get("node", edge) if isinstance(edge, dict) else edge for edge in sidecar["edges"]]))
+            for key, source, priority in (("entries", "yt-dlp entry", 90), ("carousel_media", "sidecar", 80), ("children", "sidecar", 70)):
+                children = value.get(key)
+                if isinstance(children, list) and children:
+                    groups.append((priority, source, children))
+            for child in value.values():
+                if isinstance(child, (dict, list)):
+                    walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(data)
+    if groups:
+        _, source, nodes = max(groups, key=lambda group: (group[0], len(group[2])))
+        return source, nodes
+    return "json", [data] if isinstance(data, dict) else []
+
+
+def extract_instagram_media_items_from_data(data, log_items=True):
+    """按 carousel 原始顺序建立媒体下载队列，并保留逐项调试信息。"""
+    group_source, nodes = _instagram_media_nodes(data)
+    queued = []
+    seen = {}
+    reasons = {}
+    extracted_count = 0
+
+    for index, raw_node in enumerate(nodes, 1):
+        node = raw_node if isinstance(raw_node, dict) else {}
+        typename = str(node.get("__typename") or node.get("media_type") or node.get("type") or node.get("ext") or "").lower()
+        normalized_ext = "." + str(node.get("ext") or "").lower().lstrip(".")
+        node_url_path = urlsplit(_clean_instagram_media_url(node.get("url"))).path.lower()
+        video_versions = node.get("video_versions") if isinstance(node.get("video_versions"), list) else []
+        is_video = (
+            "video" in typename or str(node.get("media_type")) == "2" or bool(node.get("video_url"))
+            or bool(video_versions) or normalized_ext in VIDEO_EXTS or any(node_url_path.endswith(ext) for ext in VIDEO_EXTS)
+            or str(node.get("vcodec") or "none").lower() not in {"", "none"}
+        )
+        media_type = "video" if is_video else "image"
+        candidates = []
+        if is_video:
+            candidates = [
+                ("video_url", node.get("video_url")),
+                ("video_versions[0].url", _nested_first(node, "video_versions", 0, "url")),
+                ("yt-dlp entry.url", node.get("url") if group_source == "yt-dlp entry" else ""),
+                ("yt-dlp requested_formats[0].url", _nested_first(node, "requested_formats", 0, "url") if group_source == "yt-dlp entry" else ""),
+                ("yt-dlp formats[0].url", next((fmt.get("url") for fmt in node.get("formats", []) if isinstance(fmt, dict) and str(fmt.get("vcodec") or "none").lower() not in {"", "none"}), "") if group_source == "yt-dlp entry" and isinstance(node.get("formats"), list) else ""),
+            ]
+        else:
+            candidates = [
+                ("display_url", node.get("display_url")),
+                ("shortcode_media.display_url", _nested_first(node, "shortcode_media", "display_url")),
+                ("image_versions2.candidates[0].url", _nested_first(node, "image_versions2", "candidates", 0, "url")),
+                ("thumbnail_src", node.get("thumbnail_src")),
+                ("yt-dlp entry.url", node.get("url") if group_source == "yt-dlp entry" else ""),
+                ("yt-dlp entry.thumbnail", node.get("thumbnail") if group_source == "yt-dlp entry" else ""),
+            ]
+
+        source_field = ""
+        candidate = ""
+        for field, value in candidates:
+            cleaned = _clean_instagram_media_url(value)
+            if cleaned.startswith(("http://", "https://")):
+                source_field, candidate = field, cleaned
+                break
+        media_id = node.get("id") or node.get("pk") or node.get("media_id") or ""
+        skip_reason = ""
+        duplicate_of = ""
+        queued_flag = False
+        if not candidate:
+            skip_reason = "missing_video_url" if is_video else "missing_image_url"
+        else:
+            extracted_count += 1
+            dedup_key = _instagram_media_dedup_key(candidate, media_id)
+            if dedup_key in seen:
+                duplicate_of = seen[dedup_key]
+                skip_reason = "duplicate"
+            else:
+                seen[dedup_key] = index
+                queued_flag = True
+                queued.append({
+                    "index": index, "media_type": media_type, "source_field": source_field,
+                    "url": candidate, "media_id": str(media_id or ""),
+                })
+        if skip_reason:
+            reasons[skip_reason] = reasons.get(skip_reason, 0) + 1
+        if log_items:
+            logging.info(
+                "Instagram carousel item index=%s media_type=%s source_field=%s url=%s queued=%s skip_reason=%s duplicate_of=%s",
+                index, media_type, source_field or group_source, candidate[:80], queued_flag, skip_reason, duplicate_of,
+            )
+
+    if log_items:
+        logging.info(
+            "Instagram carousel expected_media_count=%s extracted_media_count=%s queued_media_count=%s downloaded_media_count=0 skipped_media_count=%s skipped_reasons=%s",
+            len(nodes), extracted_count, len(queued), len(nodes) - len(queued), reasons,
+        )
+    return queued
+
+
+def extract_instagram_media_urls_from_data(data):
+    items = extract_instagram_media_items_from_data(data)
+    for item in items:
+        _INSTAGRAM_MEDIA_KIND_CACHE[item["url"]] = "视频" if item["media_type"] == "video" else "图片"
+    return [item["url"] for item in items]
+
+
+def _instagram_json_objects_from_html(decoded):
+    objects = []
+    stripped = decoded.strip()
+    if stripped.startswith(("{", "[")):
+        try:
+            objects.append(json.loads(stripped))
+        except Exception:
+            pass
+    for match in re.finditer(r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>', decoded, flags=re.I | re.S):
+        try:
+            objects.append(json.loads(unescape(match.group(1))))
+        except Exception:
+            continue
+    return objects
+
+
+def extract_instagram_media_urls_from_html(html):
+    """优先解析 HTML 内 sidecar JSON；最后才按字段正则兜底。"""
+    decoded = str(html or "")
+    for _ in range(3):
+        decoded = decoded.replace("\\/", "/").replace('\\"', '"').replace("\\u0026", "&")
+    best_items = []
+    for data in _instagram_json_objects_from_html(decoded):
+        items = extract_instagram_media_items_from_data(data, log_items=False)
+        if len(items) > len(best_items):
+            best_items = items
+    if best_items:
+        for item in best_items:
+            _INSTAGRAM_MEDIA_KIND_CACHE[item["url"]] = "视频" if item["media_type"] == "video" else "图片"
+            logging.info(
+                "Instagram carousel item index=%s media_type=%s source_field=%s url=%s queued=True skip_reason= duplicate_of=",
+                item["index"], item["media_type"], item["source_field"], item["url"][:80],
+            )
+        logging.info(
+            "Instagram carousel expected_media_count=%s extracted_media_count=%s queued_media_count=%s downloaded_media_count=0 skipped_media_count=0 skipped_reasons={}",
+            len(best_items), len(best_items), len(best_items),
+        )
+        return [item["url"] for item in best_items]
+
+    candidates = []
+    for match in re.finditer(r'"(display_url|thumbnail_src|video_url)"\s*:\s*"([^"]+)"', decoded, flags=re.I):
+        candidates.append((match.group(1), match.group(2)))
+    for match in re.finditer(r'<meta[^>]+(?:property|name)=["\'](og:image|og:video|twitter:image)["\'][^>]+content=["\']([^"\']+)', decoded, flags=re.I):
+        candidates.append((match.group(1), match.group(2)))
+    found = []
+    seen = {}
+    for index, (source_field, value) in enumerate(candidates, 1):
+        candidate = _clean_instagram_media_url(value)
+        key = _instagram_media_dedup_key(candidate)
+        duplicate_of = seen.get(key, "")
+        queued = candidate.startswith(("http://", "https://")) and not duplicate_of
+        if queued:
+            seen[key] = index
+            found.append(candidate)
+            _INSTAGRAM_MEDIA_KIND_CACHE[candidate] = "视频" if "video" in source_field.lower() else "图片"
+        logging.info(
+            "Instagram carousel item index=%s media_type=%s source_field=%s url=%s queued=%s skip_reason=%s duplicate_of=%s",
+            index, "video" if "video" in source_field.lower() else "image", source_field,
+            candidate[:80], queued, "duplicate" if duplicate_of else ("invalid_url" if not queued else ""), duplicate_of,
+        )
+    logging.info(
+        "Instagram carousel expected_media_count=unknown extracted_media_count=%s queued_media_count=%s downloaded_media_count=0 skipped_media_count=%s skipped_reasons=%s",
+        len(candidates), len(found), len(candidates) - len(found), {},
+    )
+    return found
+
+
+def _instagram_shortcode(url):
+    match = re.search(r"instagram\.com/(?:p|reel|reels|tv)/([^/?#]+)", str(url or ""), flags=re.I)
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", match.group(1) if match else "unknown")
+
+
+def _instagram_expected_count_from_url(url):
+    match = re.search(r"(?:[?&])img_index=(\d+)", str(url or ""), flags=re.I)
+    return int(match.group(1)) if match else None
+
+
+def _instagram_cookie_config():
+    configured = "IG_COOKIE_FILE" in os.environ
+    cookie_file = str(os.getenv("IG_COOKIE_FILE") or "").strip()
+    usable = bool(cookie_file and os.path.isfile(cookie_file))
+    logging.info("Instagram using_cookie_file=%s", str(usable).lower())
+    if configured and not usable:
+        detail = cookie_file or "<empty>"
+        logging.warning("Instagram IG_COOKIE_FILE不存在或不是文件：%s；将不读取Edge/Chrome cookies数据库。", detail)
+    return configured, cookie_file, usable
+
+
+def build_instagram_ytdlp_commands(base_cmd, base_url):
+    configured, cookie_file, usable = _instagram_cookie_config()
+    if usable:
+        return [(list(base_cmd) + ["--cookies", cookie_file, base_url], f"file:{cookie_file}")]
+    if configured:
+        return [(list(base_cmd) + [base_url], "none")]
+
+    commands = []
+    preferred_browser = str(os.getenv("YT_DLP_COOKIES_FROM_BROWSER") or "").strip()
+    if preferred_browser:
+        commands.append((list(base_cmd) + ["--cookies-from-browser", preferred_browser, base_url], f"browser:{preferred_browser}"))
+    for browser in ("edge", "chrome"):
+        mode = f"browser:{browser}"
+        if not any(existing_mode == mode for _, existing_mode in commands):
+            commands.append((list(base_cmd) + ["--cookies-from-browser", browser, base_url], mode))
+    commands.append((list(base_cmd) + [base_url], "none"))
+    return commands
+
+
+def _save_instagram_debug(shortcode, raw_ytdlp, raw_html, candidates):
+    debug_dir = Path(IG_DEBUG_DIR)
+    debug_dir.mkdir(parents=True, exist_ok=True)
+    paths = {
+        "ytdlp": debug_dir / f"{shortcode}_ytdlp.json",
+        "html": debug_dir / f"{shortcode}_page.html",
+        "candidates": debug_dir / f"{shortcode}_media_candidates.json",
+    }
+    ytdlp_text = str(raw_ytdlp or "").strip()
     try:
-        from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
-        parts = urlsplit(s)
-        q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
-             if k.lower() not in {"igsh", "igshid", "utm_source", "utm_medium", "utm_campaign"}]
-        return urlunsplit((parts.scheme or "https", parts.netloc, parts.path, urlencode(q, doseq=True), ""))
+        ytdlp_text = json.dumps(json.loads(ytdlp_text), ensure_ascii=False, indent=2)
     except Exception:
-        return re.sub(r"([?&])(igsh|igshid|utm_source|utm_medium|utm_campaign)=[^&]*&?", r"\1", s, flags=re.I).replace("?&", "?").rstrip("?&")
+        ytdlp_text = json.dumps({"raw_output": ytdlp_text}, ensure_ascii=False, indent=2)
+    paths["ytdlp"].write_text(ytdlp_text + "\n", encoding="utf-8")
+    paths["html"].write_text(str(raw_html or ""), encoding="utf-8")
+    paths["candidates"].write_text(json.dumps(candidates, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rendered = {key: str(path.resolve()) for key, path in paths.items()}
+    logging.warning("Instagram debug files ytdlp=%s html=%s media_candidates=%s", rendered["ytdlp"], rendered["html"], rendered["candidates"])
+    return rendered
+
+
+def _read_instagram_cookie_file(cookie_file):
+    cookies = {}
+    try:
+        with open(cookie_file, "r", encoding="utf-8", errors="ignore") as stream:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if line.startswith("#HttpOnly_"):
+                    line = line[len("#HttpOnly_"):]
+                elif not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 7:
+                    name, value = parts[5].strip(), parts[6].strip()
+                    if name:
+                        cookies[name] = value
+    except Exception as exc:
+        logging.warning("Instagram cookie file read failed path=%s error=%s", cookie_file, exc)
+    return cookies
+
+
+def _instagram_shortcode_to_media_id(shortcode):
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    value = 0
+    try:
+        for char in str(shortcode or ""):
+            value = value * 64 + alphabet.index(char)
+        return str(value) if value else ""
+    except ValueError:
+        return ""
+
+
+def _instagram_doc_ids_from_html(page_html):
+    configured = str(os.getenv("IG_GRAPHQL_DOC_ID") or "").strip()
+    found = [configured] if configured.isdigit() else []
+    text = str(page_html or "")
+    patterns = (
+        r'PolarisPostActionLoadPostQueryQuery.{0,1200}?["\'](?:id|doc_id)["\']\s*:\s*["\'](\d{8,})',
+        r'["\']doc_id["\']\s*:\s*["\'](\d{8,})["\'].{0,500}?["\']shortcode["\']',
+    )
+    for pattern in patterns:
+        for match in re.findall(pattern, text, flags=re.I | re.S):
+            if match not in found:
+                found.append(match)
+            if len(found) >= 3:
+                return found
+    return found
+
+
+def _instagram_api_headers(shortcode, cookies):
+    cookie_header = "; ".join(f"{name}={value}" for name, value in cookies.items())
+    return {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36",
+        "Referer": f"https://www.instagram.com/p/{shortcode}/",
+        "X-IG-App-ID": INSTAGRAM_WEB_APP_ID,
+        "X-CSRFToken": cookies.get("csrftoken", ""),
+        "Cookie": cookie_header,
+        "Accept": "application/json, text/plain, */*",
+    }
+
+
+def fetch_instagram_api_media(shortcode, cookie_file, page_html=""):
+    cookies = _read_instagram_cookie_file(cookie_file)
+    headers = _instagram_api_headers(shortcode, cookies)
+    variables = json.dumps({"shortcode": shortcode, "child_comment_count": 0, "fetch_comment_count": 0, "parent_comment_count": 0, "has_threaded_comments": False}, separators=(",", ":"))
+    graphql_endpoint = "https://www.instagram.com/graphql/query/"
+    attempts = []
+    for doc_id in _instagram_doc_ids_from_html(page_html):
+        attempts.append((graphql_endpoint, {"doc_id": doc_id, "variables": variables}))
+    attempts.append((graphql_endpoint, {"query_hash": INSTAGRAM_GRAPHQL_QUERY_HASH, "variables": variables}))
+    media_id = _instagram_shortcode_to_media_id(shortcode)
+    if media_id:
+        attempts.append((f"https://www.instagram.com/api/v1/media/{media_id}/info/", None))
+
+    best_items = []
+    for endpoint, params in attempts:
+        try:
+            response = requests.get(endpoint, params=params, headers=headers, timeout=30)
+            try:
+                payload = response.json()
+            except Exception:
+                payload = {}
+            response_keys = sorted(payload.keys()) if isinstance(payload, dict) else []
+            items = extract_instagram_media_items_from_data(payload, log_items=False)
+            image_count = sum(item.get("media_type") == "image" for item in items)
+            video_count = sum(item.get("media_type") == "video" for item in items)
+            logging.info(
+                "Instagram api_endpoint=%s api_status_code=%s api_response_keys=%s api_extracted_count=%s api_image_count=%s api_video_count=%s",
+                endpoint, response.status_code, response_keys, len(items), image_count, video_count,
+            )
+            if len(items) > len(best_items):
+                best_items = items
+        except Exception as exc:
+            logging.warning("Instagram api_endpoint=%s api_status_code=error api_response_keys=[] api_extracted_count=0 api_image_count=0 api_video_count=0 error=%s", endpoint, exc)
+    return best_items
+
+
+def merge_instagram_media_items(ytdlp_items, api_items):
+    ytdlp_videos = {int(item.get("index") or 0): item for item in ytdlp_items if item.get("media_type") == "video"}
+    merged = []
+    used_ytdlp_indexes = set()
+    for api_item in sorted(api_items, key=lambda item: int(item.get("index") or 0)):
+        index = int(api_item.get("index") or len(merged) + 1)
+        if api_item.get("media_type") == "video" and index in ytdlp_videos:
+            item = dict(ytdlp_videos[index])
+            used_ytdlp_indexes.add(index)
+        else:
+            item = dict(api_item)
+            item["source_field"] = item.get("source_field") or "Instagram API"
+        item["index"] = index
+        merged.append(item)
+    for index, item in sorted(ytdlp_videos.items()):
+        if index not in used_ytdlp_indexes and not any(int(value.get("index") or 0) == index for value in merged):
+            merged.append(dict(item))
+
+    deduped = []
+    seen = set()
+    for item in sorted(merged, key=lambda value: int(value.get("index") or 0)):
+        key = _instagram_media_dedup_key(item.get("url"), item.get("media_id"))
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    logging.info("Instagram merged_media_count=%s", len(deduped))
+    for item in deduped:
+        logging.info(
+            "Instagram merged item index=%s type=%s source=%s media_id=%s",
+            item.get("index"), item.get("media_type"), item.get("source_field"), item.get("media_id"),
+        )
+    return deduped
 
 
 def probe_instagram_sidecar_count(url: str):
@@ -512,14 +929,13 @@ def probe_instagram_sidecar_count(url: str):
     or yt-dlp is unavailable, return None and the caller will use a safe fallback.
     """
     base_url = strip_instagram_img_index(url)
-    candidates = [
-        ["yt-dlp", "--skip-download", "--dump-single-json", "--no-warnings", base_url],
-        [sys.executable, "-m", "yt_dlp", "--skip-download", "--dump-single-json", "--no-warnings", base_url],
-    ]
-    env = os.environ.copy()
-    cookie_file = env.get("IG_COOKIE_FILE") or env.get("INSTAGRAM_COOKIE_FILE") or ""
-    if cookie_file and os.path.exists(cookie_file):
-        candidates = [cmd[:-1] + ["--cookies", cookie_file, cmd[-1]] for cmd in candidates]
+    configured, cookie_file, usable = _instagram_cookie_config()
+    candidates = []
+    for prefix in (["yt-dlp"], [sys.executable, "-m", "yt_dlp"]):
+        cmd = prefix + ["--skip-download", "--dump-single-json", "--no-warnings"]
+        if usable:
+            cmd += ["--cookies", cookie_file]
+        candidates.append(cmd + [base_url])
 
     for cmd in candidates:
         try:
@@ -532,12 +948,12 @@ def probe_instagram_sidecar_count(url: str):
                 # For a carousel, yt-dlp normally returns each image/video as one entry.
                 count = len([e for e in entries if e])
                 if count > 1:
-                    return min(50, count)
+                    return count
             # Some extractors expose gallery metadata in different fields.
             for key in ("playlist_count", "n_entries", "count"):
                 val = data.get(key)
                 if isinstance(val, int) and val > 1:
-                    return min(50, val)
+                    return val
         except Exception:
             continue
 
@@ -545,13 +961,16 @@ def probe_instagram_sidecar_count(url: str):
     # 实际下载尝试统计图片文件，并按内容哈希去重。
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
-        for browser in ["", "edge", "chrome"]:
+        browsers = [""] if configured else ["", "edge", "chrome"]
+        for browser in browsers:
             cmd = [
                 sys.executable, "-m", "yt_dlp",
                 "--skip-unavailable-fragments", "--no-abort-on-unavailable-fragment",
                 "-o", os.path.join(tmp, "%(playlist_index)03d_%(id)s.%(ext)s"),
             ]
-            if browser:
+            if usable:
+                cmd += ["--cookies", cookie_file]
+            elif browser:
                 cmd += ["--cookies-from-browser", browser]
             cmd.append(base_url)
             try:
@@ -567,93 +986,160 @@ def probe_instagram_sidecar_count(url: str):
                     with open(path, "rb") as f:
                         hashes.add(hashlib.sha256(f.read()).hexdigest())
             if hashes:
-                return min(50, len(hashes))
+                return len(hashes)
     return None
 
-def extract_instagram_image_urls(url: str):
-    """yt-dlp 优先；图片帖无视频条目时，从 Instagram embed 提取 carousel 图片。"""
-    base_url = strip_instagram_img_index(url)
-    commands = [[sys.executable, "-m", "yt_dlp", "--skip-download", "--dump-single-json", "--no-warnings", base_url]]
-    preferred_browser = str(os.getenv("YT_DLP_COOKIES_FROM_BROWSER") or "").strip()
-    if preferred_browser:
-        commands.append([
-            sys.executable, "-m", "yt_dlp", "--cookies-from-browser", preferred_browser,
-            "--skip-download", "--dump-single-json", "--no-warnings", base_url,
-        ])
-    for cmd in commands:
+def extract_instagram_image_urls(url: str, expected_media_count=None):
+    """yt-dlp 优先；失败后从主页面/embed 内嵌 JSON 提取全部 carousel 媒体。"""
+    original_url = str(url or "").strip()
+    base_url = normalize_instagram_url(original_url)
+    user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36"
+    base_cmd = [
+        sys.executable, "-m", "yt_dlp", "--skip-download", "--dump-single-json", "--no-warnings",
+        "--yes-playlist", "--retries", "3", "--fragment-retries", "3", "--user-agent", user_agent,
+    ]
+    commands = build_instagram_ytdlp_commands(base_cmd, base_url)
+
+    try:
+        version_proc = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        yt_dlp_version = (version_proc.stdout or version_proc.stderr or "unknown").strip()
+    except Exception as exc:
+        yt_dlp_version = f"unknown ({exc})"
+    errors = []
+    best_items = []
+    best_source = ""
+    expected_media_count = expected_media_count or _instagram_expected_count_from_url(original_url)
+    raw_ytdlp = ""
+    raw_html = ""
+    raw_entries_count = 0
+    raw_null_entries = 0
+    all_candidates = {"yt_dlp": [], "html_fallback": [], "api_fallback": [], "selected": []}
+    logging.info("Instagram original_url=%s normalized_url=%s yt_dlp_version=%s", original_url, base_url, yt_dlp_version)
+
+    for cmd, cookie_mode in commands:
         try:
+            logging.info("Instagram yt-dlp cookies=%s", cookie_mode)
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=40)
-            data = json.loads(proc.stdout) if proc.returncode == 0 and (proc.stdout or "").strip() not in {"", "null"} else {}
+            stdout_text = (proc.stdout or "").strip()
+            try:
+                data = json.loads(stdout_text) if stdout_text not in {"", "null"} else {}
+            except Exception:
+                data = {}
+            entries = data.get("entries") if isinstance(data, dict) else None
+            entries_count = len(entries) if isinstance(entries, list) else 0
+            null_entries = sum(entry is None for entry in entries) if isinstance(entries, list) else 0
             if isinstance(data, dict):
                 title = instagram_caption_title(data.get("description") or data.get("title"))
                 if title:
                     _INSTAGRAM_TITLE_CACHE[base_url] = title
-            entries = data.get("entries") if isinstance(data, dict) else None
-            urls = []
-            for entry in entries or []:
-                candidate = str((entry or {}).get("url") or (entry or {}).get("thumbnail") or "").strip()
-                if candidate and candidate not in urls:
-                    urls.append(candidate)
-            if urls:
-                return urls[:50]
-        except Exception:
-            pass
-
-    try:
-        embed_url = base_url.rstrip("/") + "/embed/captioned/"
-        res = requests.get(embed_url, headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"}, timeout=30)
-        res.raise_for_status()
-        found = []
-        seen_paths = set()
-        decoded = res.text
-        for _ in range(3):
-            decoded = decoded.replace("\\/", "/").replace('\\"', '"').replace("\\u0026", "&")
-
-        caption_match = re.search(
-            r'"edge_media_to_caption"\s*:\s*\{"edges"\s*:\s*\[\{"node"\s*:\s*\{"text"\s*:\s*"((?:\\.|[^"])*)"',
-            decoded,
-            flags=re.I | re.S,
-        )
-        if caption_match:
-            try:
-                caption = json.loads(f'"{caption_match.group(1)}"')
-            except Exception:
-                caption = caption_match.group(1)
-            title = instagram_caption_title(caption)
-            if title:
-                _INSTAGRAM_TITLE_CACHE[base_url] = title
-
-        display_urls = re.findall(
-            r'"display_url"\s*:\s*"([^"]+?\.jpg[^"]*)"',
-            decoded,
-            flags=re.I,
-        )
-        patterns = [
-            r'https?://[^"\'<>\\ ]+?\.jpg[^"\'<>\\ ]*',
-            r'https:\\/\\/[^" ]+?\.jpg[^" ]*',
-        ]
-        candidate_groups = [display_urls]
-        if not display_urls:
-            candidate_groups.extend(
-                [[match.group(0) for match in re.finditer(pattern, res.text, flags=re.I)] for pattern in patterns]
+            media_items = extract_instagram_media_items_from_data(data, log_items=False)
+            if not raw_ytdlp or len(media_items) > len(all_candidates["yt_dlp"]):
+                raw_ytdlp = proc.stdout or ""
+                all_candidates["yt_dlp"] = media_items
+            if entries_count > raw_entries_count:
+                raw_entries_count = entries_count
+                raw_null_entries = null_entries
+            logging.info(
+                "Instagram yt-dlp_success=%s cookies=%s entries_count=%s extracted_media_count=%s error_detail=%s",
+                proc.returncode == 0, cookie_mode, entries_count, len(media_items), (proc.stderr or "").strip(),
             )
-        for candidates in candidate_groups:
-            for raw_candidate in candidates:
-                candidate = unescape(raw_candidate)
-                for _ in range(3):
-                    candidate = candidate.replace("\\/", "/").replace("\\u0026", "&")
-                parsed = urlparse(candidate)
-                path = parsed.path.lower()
-                host = parsed.netloc.lower()
-                if not ("cdninstagram.com" in host or "fbcdn.net" in host) or "t51.2885-19" in path:
-                    continue
-                if path in seen_paths:
-                    continue
-                seen_paths.add(path)
-                found.append(candidate)
-        return found[:50]
-    except Exception:
-        return []
+            if len(media_items) > len(best_items):
+                best_items = media_items
+                best_source = f"yt-dlp:{cookie_mode}"
+                if entries_count:
+                    expected_media_count = max(expected_media_count or 0, entries_count)
+            detail = (proc.stderr or "").strip() or f"yt-dlp returncode={proc.returncode}"
+            if proc.returncode != 0 or not media_items:
+                errors.append(f"cookies={cookie_mode}: {detail}")
+        except Exception as exc:
+            errors.append(f"cookies={cookie_mode}: {exc}")
+            logging.warning("Instagram yt-dlp_success=False cookies=%s entries_count=0 extracted_media_count=0 error_detail=%s", cookie_mode, exc)
+
+    fallback_best = []
+    for page_url in (base_url, base_url.rstrip("/") + "/embed/captioned/"):
+        try:
+            res = requests.get(page_url, headers={"User-Agent": user_agent, "Accept-Language": "ja,en-US;q=0.9,en;q=0.8", "Referer": "https://www.instagram.com/"}, timeout=30)
+            if not raw_html or page_url == base_url:
+                raw_html = res.text
+            res.raise_for_status()
+            caption_match = re.search(
+                r'"edge_media_to_caption"\s*:\s*\{"edges"\s*:\s*\[\{"node"\s*:\s*\{"text"\s*:\s*"((?:\\.|[^"])*)"',
+                res.text, flags=re.I | re.S,
+            )
+            if caption_match:
+                try:
+                    caption = json.loads(f'"{caption_match.group(1)}"')
+                except Exception:
+                    caption = caption_match.group(1)
+                title = instagram_caption_title(caption)
+                if title:
+                    _INSTAGRAM_TITLE_CACHE[base_url] = title
+            found = extract_instagram_media_urls_from_html(res.text)
+            logging.info("Instagram HTML_fallback_executed=True page=%s status=%s extracted_media_count=%s", page_url, res.status_code, len(found))
+            if len(found) > len(fallback_best):
+                fallback_best = found
+                all_candidates["html_fallback"] = found
+            if not found:
+                errors.append(f"{page_url}: no display_url/thumbnail_src/video_url/sidecar media")
+        except Exception as exc:
+            errors.append(f"{page_url}: {exc}")
+            logging.warning("Instagram HTML_fallback_executed=True page=%s extracted_media_count=0 error_detail=%s", page_url, exc)
+
+    # yt-dlp 一旦返回媒体就作为权威结果；HTML 只在 yt-dlp 完全无结果时兜底。
+    if fallback_best and not best_items:
+        best_items = [
+            {"index": index, "media_type": "video" if _INSTAGRAM_MEDIA_KIND_CACHE.get(media_url) == "视频" else "image", "source_field": "HTML fallback", "url": media_url, "media_id": ""}
+            for index, media_url in enumerate(fallback_best, 1)
+        ]
+        best_source = "HTML fallback"
+        expected_media_count = max(expected_media_count or 0, len(best_items))
+
+    api_needed = bool(
+        raw_entries_count >= 1
+        and (raw_null_entries > 0 or len(best_items) < raw_entries_count or not any(item.get("media_type") == "image" for item in best_items))
+    )
+    logging.info("Instagram api_fallback_enabled=%s", str(api_needed).lower())
+    if api_needed:
+        _, api_cookie_file, api_cookie_usable = _instagram_cookie_config()
+        api_items = fetch_instagram_api_media(_instagram_shortcode(base_url), api_cookie_file, raw_html) if api_cookie_usable else []
+        all_candidates["api_fallback"] = api_items
+        if api_items:
+            best_items = merge_instagram_media_items(best_items, api_items)
+            best_source = "yt-dlp+Instagram API"
+            expected_media_count = max(expected_media_count or 0, raw_entries_count, len(api_items))
+        elif raw_entries_count > len(best_items):
+            logging.warning(IG_HIDDEN_IMAGE_HINT)
+
+    if best_items:
+        cookie_errors = [error for error in errors if "cookies=browser:" in error or "cookies=file:" in error]
+        if best_source == "yt-dlp:none" and cookie_errors:
+            logging.warning("Instagram cookies不可用，yt-dlp无登录结果可能不完整：%s", " | ".join(cookie_errors))
+        for index, item in enumerate(best_items, 1):
+            media_url = item["url"]
+            _INSTAGRAM_MEDIA_KIND_CACHE[media_url] = "视频" if item["media_type"] == "video" else "图片"
+            logging.info(
+                "Instagram final item index=%s media_type=%s source=%s url=%s queued=True skipped=False downloaded=False skipped_reason= duplicate_of=",
+                index, item["media_type"], item.get("source_field") or best_source, media_url[:80],
+            )
+        all_candidates["selected"] = best_items
+        only_videos = all(item.get("media_type") == "video" for item in best_items)
+        incomplete = bool((expected_media_count and len(best_items) < expected_media_count) or only_videos)
+        if incomplete:
+            debug_paths = _save_instagram_debug(_instagram_shortcode(base_url), raw_ytdlp, raw_html, all_candidates)
+            logging.warning("%s debug_paths=%s", IG_INCOMPLETE_HINT, json.dumps(debug_paths, ensure_ascii=False))
+        logging.info(
+            "Instagram normalized_url=%s expected_media_count=%s extracted_media_count=%s queued_media_count=%s downloaded_media_count=0 skipped_media_count=0 source=%s skipped_reasons={} error_detail=%s",
+            base_url, expected_media_count if expected_media_count is not None else "unknown", len(best_items), len(best_items), best_source, " | ".join(errors),
+        )
+        return [item["url"] for item in best_items]
+
+    logging.error(
+        "Instagram original_url=%s normalized_url=%s detected_media_count=0 downloaded_media_count=0 yt_dlp_version=%s error_detail=%s",
+        original_url, base_url, yt_dlp_version, " | ".join(errors),
+    )
+    debug_paths = _save_instagram_debug(_instagram_shortcode(base_url), raw_ytdlp, raw_html, all_candidates)
+    logging.error("%s debug_paths=%s", IG_INCOMPLETE_HINT, json.dumps(debug_paths, ensure_ascii=False))
+    return []
 
 
 def expand_instagram_image_items(items, category: str):
@@ -665,26 +1151,38 @@ def expand_instagram_image_items(items, category: str):
     is preserved and no unrelated features are changed.
     """
     out = []
+    seen_posts = set()
     cat = str(category or "")
+    expected_by_post = {}
+    for source_item in items or []:
+        source_url = str(source_item.get("url") or "").strip()
+        if is_instagram_post_url(source_url):
+            post_url = normalize_instagram_url(source_url)
+            hint = _instagram_expected_count_from_url(source_url)
+            if hint:
+                expected_by_post[post_url] = max(expected_by_post.get(post_url, 0), hint)
     for item in items or []:
         url = str(item.get("url") or "").strip()
         title = str(item.get("title") or "").strip()
         if cat == "线上图片" and is_instagram_post_url(url):
-            image_urls = extract_instagram_image_urls(url)
-            base_url = strip_instagram_img_index(url)
+            base_url = normalize_instagram_url(url)
+            if base_url in seen_posts:
+                continue
+            seen_posts.add(base_url)
+            image_urls = extract_instagram_image_urls(base_url, expected_media_count=expected_by_post.get(base_url))
             base_title = title or _INSTAGRAM_TITLE_CACHE.get(base_url) or instagram_shortcode_title(base_url)
             if image_urls:
                 total = len(image_urls)
                 for i, image_url in enumerate(image_urls, 1):
-                    out.append({"url": image_url, "title": f"{base_title} {i:02d}_{total:02d}", "source_url": item.get("source_url") or base_url})
+                    out.append({
+                        "url": image_url,
+                        "title": f"{base_title} {i:02d}_{total:02d}",
+                        "source_url": item.get("source_url") or base_url,
+                        "media_kind": _INSTAGRAM_MEDIA_KIND_CACHE.get(image_url) or guess_kind_from_url_or_file(image_url),
+                    })
                 continue
-            detected_count = probe_instagram_sidecar_count(url)
-            if detected_count:
-                n = max(1, min(50, int(detected_count)))
-                sep = "&" if "?" in base_url else "?"
-                for i in range(1, n + 1):
-                    out.append({"url": f"{base_url}{sep}img_index={i}", "title": f"{base_title} {i:02d}_{n:02d}", "source_url": item.get("source_url") or base_url})
-                continue
+            item = dict(item)
+            item["url"] = base_url
         out.append(item)
     return out
 
@@ -3730,8 +4228,9 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
         return RedirectResponse("/easy/image?error=" + quote("没有识别到有效URL，请确认内容里包含 http 或 https 链接"), status_code=303)
 
     for item in items:
-        item["url"] = clean_instagram_tracking_url(item.get("url"))
-        item["source_url"] = item.get("source_url") or item["url"]
+        original_url = str(item.get("url") or "").strip()
+        item["source_url"] = item.get("source_url") or original_url
+        item["url"] = clean_instagram_tracking_url(original_url)
     items = expand_instagram_image_items(items, category)
     items = expand_online_page_image_items(items, category)
 
@@ -3740,12 +4239,13 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
         link = item["url"]
         title = product_name or item.get("title") or ""
         if category in ["线上图片"]:
-            kind = "图片"
+            kind = item.get("media_kind") or "图片"
         elif category in ["线上视频", "露营视频"]:
             kind = "视频"
         else:
             kind = guess_kind_from_url_or_file(link)
-        create_task(category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link)
+        task_category = "线上视频" if category == "线上图片" and kind == "视频" else category
+        create_task(task_category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link)
     worker_loop()
     return RedirectResponse("/", status_code=303)
 
