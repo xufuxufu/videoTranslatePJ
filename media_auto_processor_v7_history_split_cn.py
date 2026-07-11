@@ -38,6 +38,9 @@ import shutil
 import hashlib
 import logging
 import subprocess
+import zipfile
+import zlib
+import xml.etree.ElementTree as ET
 from html import unescape
 from datetime import datetime
 from urllib.parse import urlparse, unquote, parse_qs, urljoin, urlsplit, urlunsplit, parse_qsl, urlencode
@@ -45,10 +48,6 @@ from urllib.parse import urlparse, unquote, parse_qs, urljoin, urlsplit, urlunsp
 import requests
 import random
 import numpy as np
-from openpyxl import load_workbook, Workbook
-from openpyxl.styles import PatternFill, Font, Alignment, Border, Side
-from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.datavalidation import DataValidation
 from PIL import Image, ImageOps, ImageDraw, ImageFont, ImageFilter, ImageEnhance
 
 
@@ -66,11 +65,19 @@ SHEET_NAME = "任务队列"
 from pathlib import Path
 import sys
 
+for _stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 PORTABLE_ROOT = PROJECT_ROOT.parent.parent
 SYNC_OUTPUT_DIR = str(PORTABLE_ROOT / "kuakeBackup")
 
 WEB_DB_MODE = os.getenv("MEDIA_WEB_MODE", "").strip() == "1"
+EXCEL_DISABLED = True
+EXCEL_DISABLED_MESSAGE = "Excel module disabled (DB only mode)"
 
 # 本地程序工作目录：日志、备份、临时原始素材留在代码目录里
 BASE_DIR = str(PROJECT_ROOT / "media_project")
@@ -162,7 +169,7 @@ FINAL_VIDEO_ROOT = os.path.join(SYNC_OUTPUT_DIR, "2.视频")
 RUN_FOREVER = False
 POLL_SECONDS = 10
 
-DEFAULT_CRF = 28
+DEFAULT_CRF = 23
 DEFAULT_PRESET = "veryfast"
 FFMPEG_THREADS = 2
 
@@ -184,7 +191,7 @@ VIDEO_WATERMARK_POSITION_Y_HIGH = 0.28
 
 # 图片输出
 IMAGE_OUTPUT_SIZE = 1200
-IMAGE_JPEG_QUALITY = 94
+IMAGE_JPEG_QUALITY = 96
 IMAGE_SELFIE_RATIOS = ("原图比例", "1比1")
 SELFIE_ORIGINAL_RATIO_MAX_WIDTH = 1080
 SELFIE_PROCESSED_MAX_BYTES = 3 * 1024 * 1024
@@ -248,21 +255,24 @@ REMOVE_WATERMARK_RATIO = (0.28, 0.12)       # 去除区域宽高占比，过大�
 
 
 
-# 字体：中文 Windows / 日文 Windows 都兼容。优先中文微软雅黑，其次黑体/宋体，再尝试日文字体。
+# 字体：项目 fonts/ 优先，其次 Windows 中文字体；缺失时兜底默认字体，不让水印失败。
+PROJECT_FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
 FONT_CANDIDATES = [
-    r"C:\Windows\Fonts\msyh.ttc",      # 微软雅黑
-    r"C:\Windows\Fonts\msyhbd.ttc",    # 微软雅黑 Bold
-    r"C:\Windows\Fonts\simhei.ttf",    # 黑体
-    r"C:\Windows\Fonts\simsun.ttc",    # 宋体
-    r"C:\Windows\Fonts\YuGothB.ttc",   # 日文系统常见
+    os.path.join(PROJECT_FONTS_DIR, "MPLUSRounded1c-ExtraBold.ttf"),
+    os.path.join(PROJECT_FONTS_DIR, "MPLUSRounded1c-Bold.ttf"),
+    os.path.join(PROJECT_FONTS_DIR, "cute.ttf"),
+    r"C:\Windows\Fonts\msyh.ttc",       # Microsoft YaHei UI/微软雅黑常见集合
+    r"C:\Windows\Fonts\msyhbd.ttc",
+    r"C:\Windows\Fonts\Deng.ttf",       # DengXian
+    r"C:\Windows\Fonts\Dengb.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",     # SimHei
+    r"C:\Windows\Fonts\simsun.ttc",
+    r"C:\Windows\Fonts\YuGothB.ttc",
     r"C:\Windows\Fonts\meiryob.ttc",
     r"C:\Windows\Fonts\meiryo.ttc",
-    r"C:\Windows\Fonts\msgothic.ttc",
-    r"C:\fonts\MPLUSRounded1c-Bold.ttf",
     r"C:\fonts\MPLUSRounded1c-ExtraBold.ttf",
+    r"C:\fonts\MPLUSRounded1c-Bold.ttf",
 ]
-FONT_PATH = next((fp for fp in FONT_CANDIDATES if os.path.exists(fp)), r"C:\Windows\Fonts\msyh.ttc")
-
 FONT_PATH = next((fp for fp in FONT_CANDIDATES if os.path.exists(fp)), r"C:\Windows\Fonts\msyh.ttc")
 
 # Instagram 需要登录时可改成 "chrome" / "edge"
@@ -348,6 +358,9 @@ def setup_dirs():
     for category in NO_WATERMARK_ONLY_VIDEO_CATEGORIES:
         for sub in ["1.原视频", "2.无水印"]:
             os.makedirs(os.path.join(FINAL_VIDEO_ROOT, category, sub), exist_ok=True)
+    for category in NO_WATERMARK_ONLY_IMAGE_CATEGORIES:
+        for sub in ["1.原图", "2.无水印"]:
+            os.makedirs(os.path.join(FINAL_IMAGE_ROOT, category, sub), exist_ok=True)
 
 
 def setup_logging():
@@ -520,11 +533,12 @@ def guess_media_type(kind_text, main_link, image_link, local_path):
 
 # Excel 下拉默认选项。以后你也可以直接在 Excel 的「任务分类」里手动输入新的视频分类，
 # 例如：露营视频 / 户外视频 / 店铺视频。程序会按这个名字在「2.视频」下面自动建同级文件夹。
-TASK_CATEGORY_OPTIONS = ["线上图片", "自拍图", "线上视频", "自拍视频", "露营视频"]
+TASK_CATEGORY_OPTIONS = ["线上图片", "自拍图", "线上视频", "自拍视频", "露营视频", "露营图片", "图片文字翻译海报"]
 
-# 这些视频分类只输出：1.原视频 + 2.无水印，不生成 chibakanna / 招财猫水印版本。
+# 这些分类只输出：1.原始素材 + 2.无水印，不生成 chibakanna / 招财猫水印版本。
 # 以后如果新增类似分类，直接在这里追加，例如 {"露营视频", "户外视频"}。
 NO_WATERMARK_ONLY_VIDEO_CATEGORIES = {"露营视频"}
+NO_WATERMARK_ONLY_IMAGE_CATEGORIES = {"露营图片"}
 
 
 
@@ -595,7 +609,9 @@ def classify_source(media_type, local_path, from_watch_folder=False, task_catego
     if media_type == "video" and cat:
         return cat
 
-    # 自定义图片分类暂不扩展，避免成品图片目录变乱；仍归到线上图/自拍图。
+    if media_type == "image" and "露营" in cat:
+        return "露营图片"
+    # 其他自定义图片分类暂不扩展，避免成品图片目录变乱；仍归到线上图/自拍图。
     if media_type == "image":
         return "自拍图" if (from_watch_folder or local_path) else "线上图"
     return "自拍视频" if (from_watch_folder or local_path) else "线上视频"
@@ -613,6 +629,10 @@ def is_no_watermark_only_video_category(big_category):
     return str(big_category or "").strip() in NO_WATERMARK_ONLY_VIDEO_CATEGORIES
 
 
+def is_no_watermark_only_image_category(big_category):
+    return str(big_category or "").strip() in NO_WATERMARK_ONLY_IMAGE_CATEGORIES
+
+
 def get_video_output_watermarks(big_category):
     """根据视频分类决定输出哪些版本。
 
@@ -624,6 +644,18 @@ def get_video_output_watermarks(big_category):
         original["video_folder"] = "1.原视频"
         no_wm = dict(WATERMARKS["no_watermark"])
         no_wm["video_folder"] = "2.无水印"
+        no_wm["mode"] = "copy"
+        return [("original", original), ("no_watermark", no_wm)]
+    return list(WATERMARKS.items())
+
+
+def get_image_output_watermarks(big_category):
+    if is_no_watermark_only_image_category(big_category):
+        original = dict(WATERMARKS["original"])
+        original["folder"] = "1.原图"
+        no_wm = dict(WATERMARKS["no_watermark"])
+        no_wm["folder"] = "2.无水印"
+        no_wm["mode"] = "copy"
         return [("original", original), ("no_watermark", no_wm)]
     return list(WATERMARKS.items())
 
@@ -660,13 +692,57 @@ def build_base_filename(product_name, task_id, seq=None):
 # ============================================================
 # Excel 工具
 # ============================================================
+EXCEL_RECOVERABLE_ERRORS = (
+    zipfile.BadZipFile,
+    EOFError,
+    zlib.error,
+    OSError,
+    ValueError,
+    ET.ParseError,
+    KeyError,
+)
+
+
+def _broken_backup_path(path):
+    root, ext = os.path.splitext(path)
+    ext = ext or ".xlsx"
+    return f"{root}.broken_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}"
+
+
+def _backup_broken_excel(path, reason):
+    if not os.path.exists(path):
+        return ""
+    backup_path = _broken_backup_path(path)
+    try:
+        shutil.copy2(path, backup_path)
+        logging.warning(
+            "Excel损坏，已备份。path=%s error_type=%s error=%s backup=%s",
+            path, type(reason).__name__, reason, backup_path,
+        )
+        return backup_path
+    except Exception as exc:
+        logging.warning("Excel损坏备份失败。path=%s error_type=%s error=%s backup_error=%s", path, type(reason).__name__, reason, exc)
+        return ""
+
+
+def safe_load_workbook(path, **kwargs):
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return None
+
+
 def backup_excel():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
     if not os.path.exists(EXCEL_PATH):
         return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
     backup_name = f"Excel备份_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.path.basename(EXCEL_PATH)}"
     backup_path = os.path.join(BACKUP_DIR, backup_name)
-    shutil.copy2(EXCEL_PATH, backup_path)
-    logging.info("已备份 Excel：%s", backup_path)
+    try:
+        shutil.copy2(EXCEL_PATH, backup_path)
+        logging.info("已备份 Excel：%s", backup_path)
+    except OSError as exc:
+        logging.warning("Excel备份失败但不阻断处理。path=%s error_type=%s error=%s", EXCEL_PATH, type(exc).__name__, exc)
 
 
 def get_header_map(ws):
@@ -997,10 +1073,19 @@ def deepseek_copywriting(text):
     try:
         res = requests.post(url_api, headers=headers, json=data, timeout=45)
         res.raise_for_status()
-        return res.json()["choices"][0]["message"]["content"]
+        return simple_to_simplified(res.json()["choices"][0]["message"]["content"])
     except Exception as e:
         logging.warning("DeepSeek 文案失败，保留原文：%s", e)
-        return text
+        return simple_to_simplified(text)
+
+def simple_to_simplified(text):
+    table = str.maketrans({
+        "這": "这", "個": "个", "們": "们", "讓": "让", "會": "会", "愛": "爱", "開": "开",
+        "點": "点", "實": "实", "質": "质", "圖": "图", "種": "种", "風": "风", "寶": "宝",
+        "麗": "丽", "氣": "气", "適": "适", "覺": "觉", "歡": "欢", "買": "买", "貓": "猫",
+        "療": "疗", "裝": "装", "選": "选", "優": "优", "雜": "杂", "號": "号", "輕": "轻", "體": "体",
+    })
+    return str(text or "").translate(table).replace(",", "，").replace(".", "。").replace("!", "！").replace("?", "？")
 
 
 # ============================================================
@@ -1076,9 +1161,10 @@ def yt_dlp_cookie_browser_candidates():
     """返回 yt-dlp cookies-from-browser 的尝试顺序。
     为空字符串表示不使用 cookies；后面会自动尝试 Edge/Chrome。
     """
-    if "IG_COOKIE_FILE" in os.environ:
+    _, _, usable_cookie_file = instagram_cookie_file_args()
+    if usable_cookie_file:
         return [""]
-    candidates = [""]
+    candidates = []
     preferred = str(YT_DLP_COOKIES_FROM_BROWSER or "").strip()
     if preferred and preferred not in candidates:
         candidates.append(preferred)
@@ -1086,14 +1172,18 @@ def yt_dlp_cookie_browser_candidates():
         for browser in AUTO_COOKIE_BROWSERS:
             if browser and browser not in candidates:
                 candidates.append(browser)
+    if "" not in candidates:
+        candidates.append("")
     return candidates
 
 
 def instagram_cookie_file_args():
     configured = "IG_COOKIE_FILE" in os.environ
-    cookie_file = str(os.getenv("IG_COOKIE_FILE") or "").strip()
+    default_cookie_file = str(PROJECT_ROOT / "ig_cookies.txt")
+    cookie_file = str(os.getenv("IG_COOKIE_FILE") or "").strip() or default_cookie_file
     usable = bool(cookie_file and os.path.isfile(cookie_file))
-    logging.info("Instagram using_cookie_file=%s", str(usable).lower())
+    cookie_mode = "file" if usable else "browser"
+    logging.info("Instagram cookie_file_path=%s exists=%s cookie_mode=%s", cookie_file, str(usable).lower(), cookie_mode)
     if configured and not usable:
         logging.warning("Instagram IG_COOKIE_FILE不存在或不是文件：%s；将不读取Edge/Chrome cookies数据库。", cookie_file or "<empty>")
     return configured, cookie_file, usable
@@ -1156,19 +1246,25 @@ def clean_instagram_url(url):
 def instagram_error_hint(error):
     text = str(error or "")
     low = text.lower()
+    if "empty media response" in low:
+        return "Instagram 未返回媒体，可能需要登录/cookie，或帖子不可见。请把导出的 Instagram cookies 放到 dev 目录 ig_cookies.txt。"
+    if "failed to decrypt with dpapi" in low or "dpapi" in low:
+        return "浏览器 Cookie 无法读取。请把导出的 Instagram cookies 放到 dev 目录 ig_cookies.txt，或完全关闭 Chrome/Edge 后重试。"
+    if "could not copy chrome cookie database" in low or "could not copy" in low and "cookie" in low:
+        return "浏览器 Cookie 数据库被占用。请把导出的 Instagram cookies 放到 dev 目录 ig_cookies.txt，或完全关闭 Chrome/Edge 后重试。"
     if "isn't available to everyone" in low or "certain audiences" in low:
         return "该内容有受众限制，当前 Cookie 无权访问。请确认浏览器登录账号可以查看。"
-    if "could not copy chrome cookie database" in low:
-        return "无法复制浏览器 Cookie 数据库。请完全关闭 Edge/Chrome 后重试，或配置 IG_COOKIE_FILE。"
     if "login required" in low or "rate limit" in low or "rate-limit" in low:
-        return "Instagram 要求登录或触发限流。请在 Edge/Chrome 登录后重试。"
-    return "Instagram 可能需要登录、内容已删除或链接不可见。"
+        return "Instagram 要求登录或触发限流。请把导出的 Instagram cookies 放到 dev 目录 ig_cookies.txt 后重试。"
+    if "older than 90 days" in low:
+        return "yt-dlp 版本较旧，请更新 yt-dlp；如果仍失败，请把导出的 Instagram cookies 放到 dev 目录 ig_cookies.txt。"
+    return "Instagram 可能需要登录、内容已删除或链接不可见。请把导出的 Instagram cookies 放到 dev 目录 ig_cookies.txt，或完全关闭 Chrome/Edge 后重试。"
 
 
 def fetch_video_metadata(url, task_dir):
     url = clean_instagram_url(url)
     info_template = os.path.join(task_dir, "%(id)s.%(ext)s")
-    base_cmd = [sys.executable, "-m", "yt_dlp", "--write-info-json", "--skip-download", "-o", info_template, url]
+    base_cmd = [sys.executable, "-m", "yt_dlp", "--no-update", "--write-info-json", "--skip-download", "-o", info_template, url]
 
     last_error = None
     attempt_errors = []
@@ -1189,7 +1285,8 @@ def fetch_video_metadata(url, task_dir):
             logging.warning("视频信息获取失败%s：%s", f"（cookies={browser}）" if browser else "", e)
     else:
         all_errors = " | ".join(attempt_errors) or str(last_error or "")
-        raise RuntimeError(f"获取视频信息失败。{instagram_error_hint(all_errors)} 最后错误：{all_errors}")
+        logging.error("Instagram metadata fetch failed normalized_url=%s error_detail=%s", url, all_errors)
+        raise RuntimeError(f"获取视频信息失败。{instagram_error_hint(all_errors)}")
 
     info_file = ""
     for f in os.listdir(task_dir):
@@ -1210,6 +1307,7 @@ def download_video(url, output_path):
     url = clean_instagram_url(url)
     base_cmd = [
         sys.executable, "-m", "yt_dlp",
+        "--no-update",
         "-f", "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/best",
         "--merge-output-format", "mp4",
         "-o", output_path,
@@ -1244,9 +1342,9 @@ def download_video(url, output_path):
             logging.warning("视频下载失败%s：%s", f"（cookies={browser}）" if browser else "", e)
 
     all_errors = " | ".join(attempt_errors) or str(last_error or "")
+    logging.error("Instagram video download failed normalized_url=%s error_detail=%s", url, all_errors)
     raise RuntimeError(
         f"视频下载失败。{instagram_error_hint(all_errors)}"
-        f" 最后错误：{all_errors}"
     )
 
 
@@ -1261,13 +1359,16 @@ def watermark_draw_text(text):
     return f"　{value}　" if value else ""
 
 
-def build_vf_filter(watermark_text, ratio_label="9比16"):
+def build_vf_filter(watermark_text, ratio_label="9比16", max_short_side=1080):
     """生成视频滤镜。ratio_label 支持：9比16 / 3比4。"""
     ratio_map = {label: (w, h) for label, w, h in VIDEO_RATIOS}
     target_w, target_h = ratio_map.get(str(ratio_label), ratio_map.get("9比16", (1080, 1920)))
+    if int(max_short_side or 1080) <= 720:
+        target_w, target_h = (720, 1280) if target_h >= target_w else (1280, 720)
+    max_short_side = int(max_short_side or 1080)
 
     base_filter = (
-        "scale='if(gt(ih,1080),-2,iw)':'if(gt(ih,1080),1080,ih)':flags=lanczos,"
+        f"scale='if(gt(min(iw,ih),{max_short_side}),if(lt(iw,ih),{max_short_side},-2),iw)':'if(gt(min(iw,ih),{max_short_side}),if(lt(iw,ih),-2,{max_short_side}),ih)':flags=lanczos,"
         "crop=trunc(iw*0.98/2)*2:trunc(ih*0.98/2)*2,"
         f"scale={target_w}:{target_h}:force_original_aspect_ratio=increase:flags=lanczos,"
         f"crop={target_w}:{target_h},"
@@ -1331,26 +1432,34 @@ def get_video_resolution(path):
 
 
 def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, preset=DEFAULT_PRESET, ratio_label="9比16"):
-    vf_filter = build_vf_filter(watermark_text, ratio_label=ratio_label)
     in_w, in_h = get_video_resolution(input_video)
-    downsample_1080 = bool(in_h and in_h > 1080)
+    short_side = min([x for x in [in_w, in_h] if x] or [0])
+    downsample_1080 = bool(short_side and short_side > 1080)
     pre_w = in_w
-    pre_h = 1080 if downsample_1080 else in_h
+    pre_h = in_h
     if downsample_1080 and in_w and in_h:
-        pre_w = int(round(in_w * (1080 / in_h)))
+        if in_w <= in_h:
+            pre_w = 1080
+            pre_h = int(round(in_h * (1080 / in_w)))
+        else:
+            pre_h = 1080
+            pre_w = int(round(in_w * (1080 / in_h)))
         if pre_w % 2:
             pre_w += 1
+        if pre_h % 2:
+            pre_h += 1
     ratio_map = {label: (w, h) for label, w, h in VIDEO_RATIOS}
     out_w, out_h = ratio_map.get(str(ratio_label), ratio_map.get("9比16", (1080, 1920)))
     logging.info(
-        "视频压缩分辨率：原始=%sx%s 预处理=%sx%s 最终=%sx%s 触发1080P降采样=%s crf=%s preset=%s",
+        "视频压缩分辨率：原始=%sx%s 预处理=%sx%s 最终=%sx%s 触发短边1080P降采样=%s crf=%s preset=%s",
         in_w or "未知", in_h or "未知", pre_w or "未知", pre_h or "未知",
         out_w, out_h, "是" if downsample_1080 else "否", crf, preset
     )
     # v15：不剪视频开头，保留前面内容。音频只重置时间戳。
     af_filter = "asetpts=PTS-STARTPTS"
 
-    def make_cmd(extra_low_memory=False):
+    def make_cmd(attempt):
+        vf_filter = build_vf_filter(watermark_text, ratio_label=ratio_label, max_short_side=attempt["max_short_side"])
         cmd = [
             "ffmpeg", "-y",
             "-threads", str(FFMPEG_THREADS),
@@ -1360,8 +1469,8 @@ def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, pr
             "-vf", vf_filter,
             "-af", af_filter,
             "-c:v", "libx264",
-            "-preset", str(preset),
-            "-crf", str(crf),
+            "-preset", str(attempt["preset"]),
+            "-crf", str(attempt["crf"]),
             "-profile:v", "high",
             "-level", "4.2",
             "-pix_fmt", "yuv420p",
@@ -1371,22 +1480,48 @@ def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, pr
             "-ar", "44100",
             "-movflags", "+faststart",
         ]
-        if extra_low_memory:
-            cmd[cmd.index("-preset") + 1] = "veryfast"
+        if attempt.get("low_memory"):
             cmd[cmd.index("-x264-params") + 1] = "threads=1:lookahead-threads=1:sync-lookahead=0:rc-lookahead=10"
         cmd.append(output_video)
         return cmd
 
-    try:
-        run_cmd_no_capture(make_cmd(False), "视频生成失败")
-    except Exception as e:
-        logging.warning("视频首次生成失败，尝试低内存模式重试：%s", e)
+    base_crf = int(crf or DEFAULT_CRF)
+    attempts = [
+        {"name": "high_quality", "preset": str(preset), "crf": base_crf, "max_short_side": 1080, "timeout": 520, "low_memory": False},
+        {"name": "fallback_fast", "preset": "faster", "crf": base_crf + 3, "max_short_side": 1080, "timeout": 360, "low_memory": True},
+        {"name": "fallback_720p", "preset": "veryfast", "crf": base_crf + 4, "max_short_side": 720, "timeout": 420, "low_memory": True},
+    ]
+    last_error = ""
+    for attempt in attempts:
         if os.path.exists(output_video):
             try:
                 os.remove(output_video)
             except Exception:
                 pass
-        run_cmd_no_capture(make_cmd(True), "视频生成失败（低内存模式也失败）")
+        cmd = make_cmd(attempt)
+        start = time.time()
+        logging.info(
+            "视频编码尝试 name=%s input=%s output=%s preset=%s crf=%s max_short_side=%s timeout=%s watermark=%s",
+            attempt["name"], input_video, output_video, attempt["preset"], attempt["crf"], attempt["max_short_side"], attempt["timeout"], bool(watermark_text),
+        )
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=int(attempt["timeout"]))
+            elapsed = time.time() - start
+            if proc.returncode == 0 and os.path.exists(output_video) and os.path.getsize(output_video) > 0:
+                logging.info("视频编码成功 name=%s elapsed=%.1fs output_size_mb=%.2f", attempt["name"], elapsed, os.path.getsize(output_video) / 1024 / 1024)
+                break
+            last_error = ((proc.stderr or "")[-2000:] or (proc.stdout or "")[-2000:] or f"returncode={proc.returncode}")
+            logging.warning("视频编码失败 name=%s elapsed=%.1fs error=%s", attempt["name"], elapsed, last_error)
+        except subprocess.TimeoutExpired as exc:
+            elapsed = time.time() - start
+            last_error = f"timeout after {elapsed:.1f}s"
+            logging.warning("视频编码接近/达到超时，自动fallback。name=%s elapsed=%.1fs preset=%s crf=%s", attempt["name"], elapsed, attempt["preset"], attempt["crf"])
+        except Exception as exc:
+            elapsed = time.time() - start
+            last_error = str(exc)
+            logging.warning("视频编码异常 name=%s elapsed=%.1fs error=%s", attempt["name"], elapsed, exc)
+    else:
+        raise RuntimeError(f"视频生成失败，fallback 仍失败：{last_error}")
 
     if not os.path.exists(output_video) or os.path.getsize(output_video) == 0:
         raise RuntimeError("视频生成后文件不存在或为空")
@@ -1450,14 +1585,35 @@ def download_direct_media(url, output_path, expected_kind=""):
 
 
 def _clean_extracted_image_url(page_url, value):
-    value = unescape(str(value or "")).replace("\\/", "/").strip().strip("\"'")
+    value = unescape(str(value or "")).replace("\\/", "/").replace("\\u0026", "&").strip().strip("\"'")
     if not value or value.startswith(("data:", "javascript:")):
         return ""
     return urljoin(page_url, value)
 
 
+def normalize_extracted_image_url(url):
+    cleaned = unescape(str(url or "")).replace("\\/", "/").replace("\\u0026", "&").strip().strip("\"'")
+    if not cleaned:
+        return ""
+    if cleaned.startswith("//"):
+        cleaned = "https:" + cleaned
+    parsed = urlsplit(cleaned)
+    scheme = "https" if parsed.scheme in ("", "http", "https") else parsed.scheme
+    drop_keys = {
+        "fitin", "width", "height", "w", "h", "resize", "quality", "q", "size",
+        "format", "auto", "crop", "imwidth", "imheight", "_ex",
+    }
+    query_items = []
+    for key, value in parse_qsl(parsed.query or "", keep_blank_values=True):
+        key_low = key.lower()
+        if key_low in drop_keys or re.search(r"(width|height|size|resize|quality|crop|thumb)", key_low):
+            continue
+        query_items.append((key, value))
+    return urlunsplit((scheme, parsed.netloc.lower(), unquote(parsed.path or ""), urlencode(query_items, doseq=True), ""))
+
+
 def _image_url_dedup_key(url):
-    parsed = urlparse(url)
+    parsed = urlparse(normalize_extracted_image_url(url))
     path = unquote(parsed.path or "").rstrip("/").lower()
     # 商品 CDN 常用 query 控制尺寸；同一路径的缩略图/大图应视为同一张。
     if any(path.endswith(ext) for ext in IMAGE_EXTS):
@@ -1490,17 +1646,23 @@ def extract_image_urls_from_html(page_url, html, limit=30):
     source = html or ""
     candidates = []
 
-    def add(value, score=0):
+    def add(value, score=0, source_name="unknown"):
         full = _clean_extracted_image_url(page_url, value)
         if not full:
             return
         low = full.lower()
         if any(x in low for x in [
             "logo", "icon", "sprite", "banner", "tracking", "1x1", "pixel",
-            "noimage", "avatar", "favicon", "loading",
+            "noimage", "avatar", "favicon", "loading", "button", "btn_", "/btn",
+            "review", "coupon", "ranking", "rank", "recommend", "event",
         ]):
             return
-        candidates.append((len(candidates), score, full))
+        path = unquote(urlparse(full).path or "").lower()
+        if not any(path.endswith(ext) for ext in IMAGE_EXTS):
+            return
+        if score < 45 and ("r10s.jp" in low or "/cabinet/" in path):
+            score = 45
+        candidates.append((len(candidates), score, full, normalize_extracted_image_url(full), source_name))
 
     meta_patterns = [
         r'<meta[^>]+property=["\']og:image(?::url)?["\'][^>]+content=["\']([^"\']+)["\']',
@@ -1511,58 +1673,88 @@ def extract_image_urls_from_html(page_url, html, limit=30):
     ]
     for pat in meta_patterns:
         for match in re.finditer(pat, source, flags=re.I | re.S):
-            add(match.group(1), 100)
+            add(match.group(1), 100, "og:image")
 
-    # JSON-LD、Lemon8 等内嵌状态、gallery/carousel 常见字段。
+    def add_json_images(value, score=95, source_name="json-ld"):
+        if isinstance(value, str):
+            add(value, score, source_name)
+        elif isinstance(value, list):
+            for item in value:
+                add_json_images(item, score, source_name)
+        elif isinstance(value, dict):
+            for key in ("url", "contentUrl", "image", "images", "imageUrl", "thumbnail", "thumbnailUrl"):
+                if key in value:
+                    add_json_images(value.get(key), score, source_name)
+
+    for script_match in re.finditer(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        source,
+        flags=re.I | re.S,
+    ):
+        raw_json = unescape(script_match.group(1)).strip()
+        try:
+            payload = json.loads(raw_json)
+        except Exception:
+            continue
+        add_json_images(payload, 95)
+
+    # JSON-LD、Lemon8、Rakuten 等内嵌状态、gallery/carousel 常见字段。
     structured_patterns = [
         r'"(?:image|imageUrl|image_url|mainImage|main_image|display_url|thumbnail_url)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"',
         r'"(?:images|imageList|image_list|gallery|carousel)"\s*:\s*\[(.*?)\]',
     ]
     for match in re.finditer(structured_patterns[0], source, flags=re.I | re.S):
-        add(match.group(1), 90)
+        add(match.group(1), 90, "json-field")
     for match in re.finditer(structured_patterns[1], source, flags=re.I | re.S):
         for url_match in re.finditer(r'"((?:https?:)?\\?/\\?/[^"]+|/[^"]+\.(?:jpe?g|png|webp)(?:\?[^"]*)?)"', match.group(1), flags=re.I):
-            add(url_match.group(1), 90)
+            add(url_match.group(1), 90, "json-array")
 
     # 保留 img 标签上下文，以识别 product/gallery/carousel 主图，过滤页面装饰图。
     for tag_match in re.finditer(r"<img\b[^>]*>", source, flags=re.I | re.S):
         tag = tag_match.group(0)
-        context = tag.lower()
+        context = (source[max(0, tag_match.start() - 600):min(len(source), tag_match.end() + 600)] + tag).lower()
         score = 20
-        if any(x in context for x in ["product", "goods", "item", "gallery", "carousel", "main", "rakuten", "yahoo", "plaza"]):
+        if any(x in context for x in [
+            "product", "goods", "item", "gallery", "carousel", "main", "rakuten", "yahoo", "plaza",
+            "itemdescription", "description", "商品説明", "スマホ商品説明", "sp_itemdescription",
+        ]):
             score += 45
         size_match = re.search(r'(?:width|height)=["\']?(\d{2,4})', context)
         if size_match and int(size_match.group(1)) >= 300:
             score += 20
         for attr_match in re.finditer(
-            r'(?:src|data-src|data-original|data-lazy-src|data-zoom-image)=["\']([^"\']+)["\']',
+            r'(?:src|data-src|data-original|data-lazy-src|data-zoom-image|data-main-image|data-image|data-url|data-img)=["\']([^"\']+)["\']',
             tag,
             flags=re.I,
         ):
-            add(attr_match.group(1), score)
+            add(attr_match.group(1), score, "img-attr")
         for srcset_match in re.finditer(r'(?:srcset|data-srcset)=["\']([^"\']+)["\']', tag, flags=re.I):
             for part in srcset_match.group(1).split(","):
-                add(part.strip().split(" ")[0], score)
+                add(part.strip().split(" ")[0], score, "srcset")
 
     # 最后兜底页面中的图片直链；要求 URL 本身带商品图片特征。
     for match in re.finditer(r'(https?://[^"\'<>\s]+\.(?:jpg|jpeg|png|webp)(?:\?[^"\'<>\s]*)?)', source, flags=re.I):
         url = match.group(1)
         low = url.lower()
         score = 45 if any(x in low for x in ["product", "goods", "item", "gallery", "carousel", "cabinet", "rakuten", "yahoo"]) else 10
-        add(url, score)
+        add(url, score, "direct-url")
 
     best_by_key = {}
-    for order, score, url in candidates:
+    for order, score, url, normalized_url, source_name in candidates:
         key = _image_url_dedup_key(url)
         previous = best_by_key.get(key)
         if previous is None or score > previous[1]:
-            best_by_key[key] = (order, score, url)
+            best_by_key[key] = (order, score, url, normalized_url, source_name)
 
     selected = [item for item in best_by_key.values() if item[1] >= 40]
     if not selected and best_by_key:
         selected = [max(best_by_key.values(), key=lambda item: item[1])]
     selected.sort(key=lambda item: item[0])
-    return [item[2] for item in selected[:max(1, int(limit or 30))]]
+    selected = selected[:max(1, int(limit or 30))]
+    logging.info("商品页图片提取 raw_count=%s normalized_count=%s page=%s", len(candidates), len(best_by_key), page_url)
+    for index, item in enumerate(selected, 1):
+        logging.info("商品页图片候选 index=%s source=%s url=%s normalized_url=%s", index, item[4], item[2], item[3])
+    return [item[2] for item in selected]
 
 
 def extract_image_url_from_html(page_url, html):
@@ -1630,6 +1822,7 @@ def download_instagram_image_with_ytdlp(url, output_path, task_dir):
     def make_base_cmd(cookie_browser=""):
         cmd = [
             sys.executable, "-m", "yt_dlp",
+            "--no-update",
             "--skip-unavailable-fragments",
             "--no-abort-on-unavailable-fragment",
             "--yes-playlist",
@@ -2082,12 +2275,13 @@ def load_fixed_selfie_watermark_font(text, size):
     if "chibakanna" in str(text or "").lower():
         return load_font(size)
     bold_candidates = [
+        os.path.join(PROJECT_FONTS_DIR, "MPLUSRounded1c-ExtraBold.ttf"),
+        os.path.join(PROJECT_FONTS_DIR, "MPLUSRounded1c-Bold.ttf"),
         r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\Dengb.ttf",
+        r"C:\Windows\Fonts\Deng.ttf",
         r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\YuGothB.ttc",
-        r"C:\Windows\Fonts\meiryob.ttc",
-        r"C:\fonts\MPLUSRounded1c-ExtraBold.ttf",
-        r"C:\fonts\MPLUSRounded1c-Bold.ttf",
     ]
     for fp in bold_candidates:
         try:
@@ -2223,7 +2417,7 @@ def fallback_hashtags(product_name, text=""):
     for x in base:
         if x not in out:
             out.append(x)
-    return " ".join("#" + x for x in out[:12])
+    return " ".join("#" + x for x in out[:5])
 
 
 def deepseek_hashtags(product_name, text=""):
@@ -2235,7 +2429,7 @@ def deepseek_hashtags(product_name, text=""):
     data = {
         "model": "deepseek-chat",
         "messages": [
-            {"role": "system", "content": "你是小红书运营助手。根据商品和内容生成8-12个中文小红书话题标签。只输出标签，用空格分隔，每个标签以#开头，不要解释。"},
+            {"role": "system", "content": "你是小红书运营助手。根据商品和内容生成最多5个高相关、高流量、小红书风格话题标签。只输出简体中文标签，用空格分隔，每个标签以#开头，不要解释。"},
             {"role": "user", "content": f"商品名：{product_name}\n内容：{str(text)[:1000]}"},
         ],
         "temperature": 0.5,
@@ -2244,8 +2438,9 @@ def deepseek_hashtags(product_name, text=""):
     try:
         res = requests.post(url_api, headers=headers, json=data, timeout=30)
         res.raise_for_status()
-        content = res.json()["choices"][0]["message"]["content"].strip()
-        return content or fallback_hashtags(product_name, text)
+        content = simple_to_simplified(res.json()["choices"][0]["message"]["content"].strip())
+        tags = [x if x.startswith("#") else "#" + x for x in re.split(r"\s+", content) if x.strip()]
+        return " ".join(tags[:5]) or fallback_hashtags(product_name, text)
     except Exception as e:
         logging.warning("DeepSeek hashtags 生成失败，使用本地兜底：%s", e)
         return fallback_hashtags(product_name, text)
@@ -2273,7 +2468,7 @@ def write_publish_copy_file(out_dir, base_name, product_name, body_text="", sour
         f.write("标题：\n")
         f.write(title.strip() + "\n\n")
         f.write("正文：\n")
-        f.write(body.strip() + "\n\n")
+        f.write(simple_to_simplified(body).strip() + "\n\n")
         f.write("话题：\n")
         f.write((hashtags or fallback_hashtags(product_name, source_text)).strip() + "\n")
     return path
@@ -2283,11 +2478,11 @@ def save_jpeg_with_size_limit(img, output_image, max_bytes=None):
     if not max_bytes:
         img.save(output_image, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True, progressive=True)
         return
-    for quality in [92, 90, 88, 86, 84, 82, 80, 78]:
+    for quality in [IMAGE_JPEG_QUALITY, 95]:
         img.save(output_image, format="JPEG", quality=quality, optimize=True, progressive=True)
         if os.path.getsize(output_image) <= max_bytes:
             return
-    logging.warning("自拍图处理版仍超过 3MB：%s %.2fMB", output_image, file_size_mb(output_image))
+    logging.warning("自拍图处理版为保证清晰度不再低于95质量，可能仍超过 3MB：%s %.2fMB", output_image, file_size_mb(output_image))
 
 
 def resize_original_ratio_for_selfie(img, max_width=SELFIE_ORIGINAL_RATIO_MAX_WIDTH):
@@ -2591,7 +2786,8 @@ def process_image_row(ws, row, header_map, seq_counter, source=None, from_watch_
     remove_existing_wm = ENABLE_REMOVE_EXISTING_WATERMARK or remove_flag in ["是", "yes", "YES", "1", "true", "True"]
 
     final_infos = {}
-    for key, wm in WATERMARKS.items():
+    selected_image_wms = get_image_output_watermarks(big_category)
+    for key, wm in selected_image_wms:
         sub_folder = wm["folder"]
         out_dir = build_final_dir("image", big_category, sub_folder, task_id, product_name)
         os.makedirs(out_dir, exist_ok=True)
@@ -2647,8 +2843,10 @@ def process_image_row(ws, row, header_map, seq_counter, source=None, from_watch_
     cover_path_for_excel = ""
     copy_path_for_excel = ""
     image_copy_body = deepseek_copywriting(source_title or product_name)
-    for key in ["chibakanna", "zhaocaimao", "no_watermark"]:
-        wm = WATERMARKS[key]
+    cover_copy_keys = ["no_watermark"] if is_no_watermark_only_image_category(big_category) else ["chibakanna", "zhaocaimao", "no_watermark"]
+    image_wm_map = {key: wm for key, wm in selected_image_wms}
+    for key in cover_copy_keys:
+        wm = image_wm_map.get(key) or WATERMARKS[key]
         out_dir = build_final_dir("image", big_category, wm["folder"], task_id, product_name)
         if ENABLE_COVER_IMAGE:
             cover_path = os.path.join(out_dir, f"{base_name}_封面.jpg")
@@ -2668,8 +2866,10 @@ def process_image_row(ws, row, header_map, seq_counter, source=None, from_watch_
 
     base_final = final_infos["no_watermark"]["info"]
     set_cell(ws, row, header_map, "成品图片大小（原图）", final_infos["original"]["info"]["size_mb"])
-    set_cell(ws, row, header_map, "成品图片大小（招财猫）", final_infos["zhaocaimao"]["info"]["size_mb"])
-    set_cell(ws, row, header_map, "成品图片大小（chibakanna）", final_infos["chibakanna"]["info"]["size_mb"])
+    if "zhaocaimao" in final_infos:
+        set_cell(ws, row, header_map, "成品图片大小（招财猫）", final_infos["zhaocaimao"]["info"]["size_mb"])
+    if "chibakanna" in final_infos:
+        set_cell(ws, row, header_map, "成品图片大小（chibakanna）", final_infos["chibakanna"]["info"]["size_mb"])
     if "成品图片大小（无水印）" in header_map:
         set_cell(ws, row, header_map, "成品图片大小（无水印）", final_infos["no_watermark"]["info"]["size_mb"])
     set_cell(ws, row, header_map, "成品图片尺寸", base_final["resolution"])
@@ -2761,6 +2961,8 @@ def archive_uploaded_source_if_needed(source_path, media_type):
 # ============================================================
 
 def append_uploads_to_excel():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return 0
     """把上传文件夹中的自拍图/自拍视频先登记到 Excel，避免自拍素材绕过 Excel 管理。"""
     ensure_excel_template()
     wb = load_workbook(EXCEL_PATH)
@@ -2816,7 +3018,7 @@ def append_uploads_to_excel():
                 added += 1 if add_one(src, "自拍视频", "视频") else 0
 
     if added:
-        wb.save(EXCEL_PATH)
+        _atomic_save_workbook(wb, EXCEL_PATH)
         logging.info("本轮新增登记上传文件：%s 个", added)
     # Windows 上 openpyxl 不关闭工作簿时，后面马上重新打开 Excel 可能读不到新登记内容或被锁。
     try:
@@ -2980,6 +3182,112 @@ def should_archive_to_history(status):
     return str(status or "").strip() in ["已完成", "失败"]
 
 
+HISTORY_EXCEL_REBUILT_MESSAGE = "历史Excel文件损坏，已自动重建模板；原文件已备份。"
+HISTORY_EXCEL_RECOVERABLE_ERRORS = EXCEL_RECOVERABLE_ERRORS
+
+
+def _atomic_save_workbook(wb, target_path):
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
+    target_dir = os.path.dirname(target_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    tmp_path = os.path.join(
+        target_dir,
+        f".{os.path.basename(target_path)}.{os.getpid()}.{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.tmp",
+    )
+    try:
+        wb.save(tmp_path)
+        os.replace(tmp_path, target_path)
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except Exception:
+            pass
+
+
+def _backup_broken_history_excel(reason=""):
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return ""
+    if not os.path.exists(HISTORY_EXCEL_PATH):
+        return ""
+    broken_path = _broken_backup_path(HISTORY_EXCEL_PATH)
+    try:
+        os.replace(HISTORY_EXCEL_PATH, broken_path)
+    except OSError:
+        broken_path = f"{os.path.splitext(HISTORY_EXCEL_PATH)[0]}.broken_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.getpid()}.xlsx"
+        shutil.copy2(HISTORY_EXCEL_PATH, broken_path)
+        try:
+            os.remove(HISTORY_EXCEL_PATH)
+        except OSError:
+            pass
+    logging.warning("%s path=%s error_type=%s backup=%s rebuilt=pending reason=%s", HISTORY_EXCEL_REBUILT_MESSAGE, HISTORY_EXCEL_PATH, type(reason).__name__, broken_path, reason)
+    return broken_path
+
+
+def _create_history_excel_template():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
+    wb = Workbook()
+    try:
+        ws = wb.active
+        ws.title = SHEET_NAME
+        headers = get_history_headers()
+        for col, header in enumerate(headers, start=1):
+            ws.cell(row=1, column=col, value=header)
+        style_task_sheet(ws, headers)
+
+        guide = wb.create_sheet("说明")
+        rows = [
+            ["说明", "内容"],
+            ["用途", "这里保存已完成/失败任务的完整历史记录，包含原链接、商品名、输出路径、失败原因等。"],
+            ["当前任务", "请只在 视频图片任务模板_v1.xlsx 里追加新任务，不要在历史表里追加。"],
+            ["归档规则", "程序处理完成后，会把已完成/失败的整行移到这里，并从当前任务模板删除。"],
+        ]
+        for r, row_data in enumerate(rows, start=1):
+            for c, v in enumerate(row_data, start=1):
+                guide.cell(row=r, column=c, value=v)
+        guide.column_dimensions["A"].width = 18
+        guide.column_dimensions["B"].width = 90
+        guide["A1"].fill = PatternFill("solid", fgColor="0F766E")
+        guide["B1"].fill = PatternFill("solid", fgColor="0F766E")
+        guide["A1"].font = Font(bold=True, color="FFFFFF")
+        guide["B1"].font = Font(bold=True, color="FFFFFF")
+        _atomic_save_workbook(wb, HISTORY_EXCEL_PATH)
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+
+
+def _create_task_excel_template():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
+    wb = Workbook()
+    try:
+        ws = wb.active
+        ws.title = SHEET_NAME
+        visible_headers = get_task_visible_headers()
+        runtime_headers = get_required_headers()
+        for col, header in enumerate(visible_headers, start=1):
+            ws.cell(row=1, column=col, value=header)
+        ensure_columns(ws, runtime_headers)
+        style_task_sheet(ws, runtime_headers)
+        hide_machine_columns(ws, visible_headers)
+        dv = DataValidation(type="list", formula1='"线上图片,自拍图,线上视频,自拍视频,露营视频,露营图片,图片文字翻译海报"', allow_blank=True)
+        ws.add_data_validation(dv)
+        if "任务分类" in get_header_map(ws):
+            dv.add(f"{get_column_letter(get_header_map(ws)['任务分类'])}2:{get_column_letter(get_header_map(ws)['任务分类'])}5000")
+        _atomic_save_workbook(wb, EXCEL_PATH)
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+    logging.info("已自动创建 Excel 模板：%s", EXCEL_PATH)
+
+
 def hide_machine_columns(ws, visible_headers=None):
     """当前任务模板只显示人工要看的列，其余程序列隐藏。"""
     visible = set(visible_headers or get_task_visible_headers())
@@ -2992,10 +3300,27 @@ def hide_machine_columns(ws, visible_headers=None):
 
 
 def ensure_history_excel_template():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return ""
     os.makedirs(os.path.dirname(HISTORY_EXCEL_PATH), exist_ok=True)
     headers = get_history_headers()
     if os.path.exists(HISTORY_EXCEL_PATH):
-        wb = load_workbook(HISTORY_EXCEL_PATH)
+        try:
+            if os.path.getsize(HISTORY_EXCEL_PATH) < 128:
+                _backup_broken_history_excel("file too small")
+                _create_history_excel_template()
+                return HISTORY_EXCEL_REBUILT_MESSAGE
+        except OSError as exc:
+            logging.warning("历史 Excel 状态检查失败，不影响媒体任务：%s", exc)
+            return ""
+    if os.path.exists(HISTORY_EXCEL_PATH):
+        try:
+            wb = safe_load_workbook(HISTORY_EXCEL_PATH)
+        except HISTORY_EXCEL_RECOVERABLE_ERRORS as exc:
+            backup_path = _backup_broken_history_excel(exc)
+            _create_history_excel_template()
+            logging.warning("历史Excel已重建。path=%s error_type=%s backup=%s rebuilt=True", HISTORY_EXCEL_PATH, type(exc).__name__, backup_path)
+            return HISTORY_EXCEL_REBUILT_MESSAGE
         try:
             if SHEET_NAME not in wb.sheetnames:
                 ws = wb.create_sheet(SHEET_NAME, 0)
@@ -3004,49 +3329,40 @@ def ensure_history_excel_template():
             ws = wb[SHEET_NAME]
             ensure_columns(ws, headers)
             style_task_sheet(ws, headers)
-            wb.save(HISTORY_EXCEL_PATH)
+            _atomic_save_workbook(wb, HISTORY_EXCEL_PATH)
+        except HISTORY_EXCEL_RECOVERABLE_ERRORS as exc:
+            backup_path = _backup_broken_history_excel(exc)
+            _create_history_excel_template()
+            logging.warning("历史Excel修复失败后已重建。path=%s error_type=%s backup=%s rebuilt=True", HISTORY_EXCEL_PATH, type(exc).__name__, backup_path)
+            return ""
         finally:
             try:
                 wb.close()
             except Exception:
                 pass
-        return
+        return ""
 
-    wb = Workbook()
-    ws = wb.active
-    ws.title = SHEET_NAME
-    for col, header in enumerate(headers, start=1):
-        ws.cell(row=1, column=col, value=header)
-    style_task_sheet(ws, headers)
-
-    guide = wb.create_sheet("说明")
-    rows = [
-        ["说明", "内容"],
-        ["用途", "这里保存已完成/失败任务的完整历史记录，包含原链接、商品名、输出路径、失败原因等。"],
-        ["当前任务", "请只在 视频图片任务模板_v1.xlsx 里追加新任务，不要在历史表里追加。"],
-        ["归档规则", "程序处理完成后，会把已完成/失败的整行移到这里，并从当前任务模板删除。"],
-    ]
-    for r, row_data in enumerate(rows, start=1):
-        for c, v in enumerate(row_data, start=1):
-            guide.cell(row=r, column=c, value=v)
-    guide.column_dimensions["A"].width = 18
-    guide.column_dimensions["B"].width = 90
-    guide["A1"].fill = PatternFill("solid", fgColor="0F766E")
-    guide["B1"].fill = PatternFill("solid", fgColor="0F766E")
-    guide["A1"].font = Font(bold=True, color="FFFFFF")
-    guide["B1"].font = Font(bold=True, color="FFFFFF")
-    wb.save(HISTORY_EXCEL_PATH)
-    try:
-        wb.close()
-    except Exception:
-        pass
+    _create_history_excel_template()
+    return ""
 
 
 def append_rows_to_history(row_dicts):
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return True
     if not row_dicts:
         return
-    ensure_history_excel_template()
-    wb = load_workbook(HISTORY_EXCEL_PATH)
+    notice = ensure_history_excel_template()
+    try:
+        wb = safe_load_workbook(HISTORY_EXCEL_PATH)
+    except HISTORY_EXCEL_RECOVERABLE_ERRORS as exc:
+        _backup_broken_history_excel(exc)
+        notice = HISTORY_EXCEL_REBUILT_MESSAGE
+        try:
+            _create_history_excel_template()
+            wb = safe_load_workbook(HISTORY_EXCEL_PATH)
+        except HISTORY_EXCEL_RECOVERABLE_ERRORS as retry_exc:
+            logging.warning("历史 Excel 写入跳过，不影响媒体任务完成：%s", retry_exc)
+            return notice
     try:
         ws = wb[SHEET_NAME]
         headers = get_history_headers()
@@ -3057,13 +3373,20 @@ def append_rows_to_history(row_dicts):
             for h in headers:
                 if h in header_map:
                     set_cell(ws, r, header_map, h, row_data.get(h, ""))
-        wb.save(HISTORY_EXCEL_PATH)
+        _atomic_save_workbook(wb, HISTORY_EXCEL_PATH)
         logging.info("已归档到历史 Excel：%s 行 -> %s", len(row_dicts), HISTORY_EXCEL_PATH)
+    except PermissionError as exc:
+        logging.warning("历史 Excel 被占用或无权限，已跳过归档，不影响媒体任务完成：%s", exc)
+        return notice
+    except OSError as exc:
+        logging.warning("历史 Excel 写入失败，已跳过归档，不影响媒体任务完成：%s", exc)
+        return notice
     finally:
         try:
             wb.close()
         except Exception:
             pass
+    return notice or True
 
 
 def get_required_headers():
@@ -3094,12 +3417,25 @@ def get_required_headers():
 
 
 def ensure_excel_template():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
     os.makedirs(os.path.dirname(EXCEL_PATH), exist_ok=True)
     visible_headers = get_task_visible_headers()
     runtime_headers = get_required_headers()
 
     if os.path.exists(EXCEL_PATH):
-        wb = load_workbook(EXCEL_PATH)
+        try:
+            if os.path.getsize(EXCEL_PATH) < 128:
+                backup_path = _backup_broken_excel(EXCEL_PATH, "file too small")
+                _create_task_excel_template()
+                logging.warning("当前任务Excel已重建。path=%s backup=%s rebuilt=True", EXCEL_PATH, backup_path)
+                return
+            wb = safe_load_workbook(EXCEL_PATH)
+        except EXCEL_RECOVERABLE_ERRORS as exc:
+            backup_path = _backup_broken_excel(EXCEL_PATH, exc)
+            _create_task_excel_template()
+            logging.warning("当前任务Excel已重建。path=%s error_type=%s backup=%s rebuilt=True", EXCEL_PATH, type(exc).__name__, backup_path)
+            return
         try:
             if SHEET_NAME not in wb.sheetnames:
                 ws = wb.create_sheet(SHEET_NAME, 0)
@@ -3111,7 +3447,11 @@ def ensure_excel_template():
             ensure_columns(ws, runtime_headers)
             style_task_sheet(ws, runtime_headers)
             hide_machine_columns(ws, visible_headers)
-            wb.save(EXCEL_PATH)
+            _atomic_save_workbook(wb, EXCEL_PATH)
+        except EXCEL_RECOVERABLE_ERRORS as exc:
+            backup_path = _backup_broken_excel(EXCEL_PATH, exc)
+            _create_task_excel_template()
+            logging.warning("当前任务Excel修复失败后已重建。path=%s error_type=%s backup=%s rebuilt=True", EXCEL_PATH, type(exc).__name__, backup_path)
         finally:
             try:
                 wb.close()
@@ -3132,7 +3472,7 @@ def ensure_excel_template():
     # 下拉项：保留默认选项；以后也可以直接手动输入新的 xxx视频 分类。
     if "任务分类" in header_map:
         col_letter = get_column_letter(header_map["任务分类"])
-        dv = DataValidation(type="list", formula1='"线上图片,自拍图,线上视频,自拍视频,露营视频"', allow_blank=True)
+        dv = DataValidation(type="list", formula1='"线上图片,自拍图,线上视频,自拍视频,露营视频,露营图片,图片文字翻译海报"', allow_blank=True)
         ws.add_data_validation(dv)
         dv.add(f"{col_letter}2:{col_letter}5000")
 
@@ -3168,7 +3508,7 @@ def ensure_excel_template():
         for cell in row:
             cell.alignment = Alignment(vertical="center", wrap_text=True)
 
-    wb.save(EXCEL_PATH)
+    _atomic_save_workbook(wb, EXCEL_PATH)
     try:
         wb.close()
     except Exception:
@@ -3177,10 +3517,18 @@ def ensure_excel_template():
 
 
 def process_excel_once():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
     ensure_excel_template()
     ensure_history_excel_template()
     backup_excel()
-    wb = load_workbook(EXCEL_PATH)
+    try:
+        wb = safe_load_workbook(EXCEL_PATH)
+    except EXCEL_RECOVERABLE_ERRORS as exc:
+        backup_path = _backup_broken_excel(EXCEL_PATH, exc)
+        _create_task_excel_template()
+        logging.warning("当前任务Excel处理前损坏，已重建并跳过本轮。path=%s error_type=%s backup=%s rebuilt=True", EXCEL_PATH, type(exc).__name__, backup_path)
+        return
     try:
         if SHEET_NAME not in wb.sheetnames:
             raise RuntimeError(f"Excel 中找不到 Sheet：{SHEET_NAME}")
@@ -3201,24 +3549,34 @@ def process_excel_once():
         logging.info("Excel待处理任务：%s 行", len(pending_rows))
 
         for row in range(2, ws.max_row + 1):
-            seq_counter = process_row(ws, row, header_map, seq_counter)
-            wb.save(EXCEL_PATH)
+            try:
+                seq_counter = process_row(ws, row, header_map, seq_counter)
+            except EXCEL_RECOVERABLE_ERRORS as exc:
+                logging.warning("Excel第%s行读取/写入异常，已跳过该行继续处理。error_type=%s error=%s", row, type(exc).__name__, exc)
+                continue
+            _atomic_save_workbook(wb, EXCEL_PATH)
 
         # v7：已完成/失败移动到历史 Excel，当前任务模板只保留待处理/处理中任务。
         archive_rows = []
+        archive_row_numbers = []
         for row in range(ws.max_row, 1, -1):
             status = get_cell(ws, row, header_map, "处理状态")
             if should_archive_to_history(status):
                 row_dict = {h: get_cell(ws, row, header_map, h) for h in get_required_headers()}
                 archive_rows.append(row_dict)
-                ws.delete_rows(row, 1)
+                archive_row_numbers.append(row)
         archive_rows.reverse()
         if archive_rows:
-            append_rows_to_history(archive_rows)
-            logging.info("当前任务模板已清理已完成/失败任务：%s 行", len(archive_rows))
+            archive_result = append_rows_to_history(archive_rows)
+            if archive_result is True or archive_result == HISTORY_EXCEL_REBUILT_MESSAGE:
+                for row in archive_row_numbers:
+                    ws.delete_rows(row, 1)
+                logging.info("当前任务模板已清理已完成/失败任务：%s 行", len(archive_rows))
+            else:
+                logging.warning("历史 Excel 归档未完成，当前任务模板保留已处理行，不影响本次媒体处理。")
 
         hide_machine_columns(ws, get_task_visible_headers())
-        wb.save(EXCEL_PATH)
+        _atomic_save_workbook(wb, EXCEL_PATH)
     finally:
         try:
             wb.close()
@@ -3228,13 +3586,15 @@ def process_excel_once():
 
 
 def migrate_excel_paths_to_relative():
-    """启动时自动把 Excel 中旧 kuakeBackup 路径改成 kuakeBackup\..."""
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    return
+    r"""启动时自动把 Excel 中旧 kuakeBackup 路径改成 kuakeBackup\..."""
     try:
         paths = [EXCEL_PATH, HISTORY_EXCEL_PATH]
         for xlsx in paths:
             if not os.path.exists(xlsx):
                 continue
-            wb = load_workbook(xlsx)
+            wb = safe_load_workbook(xlsx)
             changed = 0
             try:
                 for ws in wb.worksheets:
@@ -3246,7 +3606,7 @@ def migrate_excel_paths_to_relative():
                                     cell.value = new_v
                                     changed += 1
                 if changed:
-                    wb.save(xlsx)
+                    _atomic_save_workbook(wb, xlsx)
                     logging.info("已迁移 Excel 路径为相对路径：%s，修改 %s 个单元格", xlsx, changed)
             finally:
                 try:
@@ -3263,27 +3623,13 @@ def main():
     logging.info("====== 图片/视频自动处理程序 v6 自定义分类版 启动 ======")
     logging.info("共享输出目录：%s", SYNC_OUTPUT_DIR)
     logging.info("程序文件目录：%s", PROGRAM_DIR)
-    logging.info("当前任务Excel路径：%s", EXCEL_PATH)
-    logging.info("历史Excel路径：%s", HISTORY_EXCEL_PATH)
     logging.info("图片上传文件夹：%s", IMAGE_WATCH_DIR)
     logging.info("最终图片目录：%s", FINAL_IMAGE_ROOT)
     logging.info("最终视频目录：%s", FINAL_VIDEO_ROOT)
-
-    while True:
-        if WEB_DB_MODE:
-            logging.info("WEB_DB_MODE=1，跳过上传文件夹自动登记，只处理当前Excel任务。")
-        else:
-            added_count = append_uploads_to_excel()
-            if added_count:
-                time.sleep(0.5)
-
-        logging.info("开始处理 Excel 任务队列...")
-        process_excel_once()
-        if not RUN_FOREVER:
-            break
-        time.sleep(POLL_SECONDS)
-
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    logging.info("DB-only 模式：核心脚本不读取、不写入、不创建 Excel，不启动 Excel 轮询。")
     logging.info("====== 本轮处理结束 ======")
+    return
 
 
 if __name__ == "__main__":

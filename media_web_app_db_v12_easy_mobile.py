@@ -25,6 +25,8 @@ import uuid
 import shutil
 import sqlite3
 import zipfile
+import zlib
+import xml.etree.ElementTree as ET
 import subprocess
 import threading
 import hashlib
@@ -44,6 +46,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 PORTABLE_ROOT = PROJECT_ROOT.parent.parent
 KUAK_BACKUP_DIR = PORTABLE_ROOT / "kuakeBackup"
 SYNC_OUTPUT_DIR = str(KUAK_BACKUP_DIR)
+
+for _stream in (getattr(sys, "stdout", None), getattr(sys, "stderr", None)):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 def resolve_portable_path(value):
     if value is None:
@@ -84,8 +92,12 @@ def basename_of_path(value):
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, JSONResponse, PlainTextResponse
-from openpyxl import load_workbook, Workbook
-from media_auto_processor_v7_history_split_cn import extract_image_urls_from_page
+from PIL import Image, ImageOps, ImageDraw, ImageFont
+import media_auto_processor_v7_history_split_cn as processor
+
+HISTORY_EXCEL_REBUILT_MESSAGE = processor.HISTORY_EXCEL_REBUILT_MESSAGE
+extract_image_urls_from_page = processor.extract_image_urls_from_page
+normalize_extracted_image_url = processor.normalize_extracted_image_url
 
 # =========================
 # 路径配置
@@ -108,13 +120,17 @@ ZIP_DIR = os.path.join(WEB_DATA_DIR, "打包下载")
 THUMB_DIR = os.path.join(WEB_DATA_DIR, "缩略图")
 RECYCLE_DIR = os.path.join(WEB_DATA_DIR, "回收站")
 RECEIPT_DIR = os.path.join(WEB_DATA_DIR, "小票")
+POSTER_DIR = os.path.join(WEB_DATA_DIR, "图片文字翻译海报")
 DB_PATH = os.path.join(WEB_DATA_DIR, "media_tasks.db")
 PROCESS_TIMEOUT_SECONDS = 600  # 单个处理程序最多运行10分钟，超时后当前任务失败并继续下一个
 IMAGE_BATCH_LIMIT = 8          # 图片批量处理：一次最多写入8条图片任务到Excel
-ENABLE_RAKUTEN_MULTI_IMAGE = False
+IMAGE_WORKER_CONCURRENCY = 2
+VIDEO_WORKER_CONCURRENCY = 1
+ENABLE_RAKUTEN_MULTI_IMAGE = True
 RAKUTEN_MULTI_IMAGE_LIMIT = 12
 
-DEFAULT_CATEGORIES = ["自动识别", "线上视频", "线上图片", "自拍图", "自拍视频", "露营视频"]
+DEFAULT_CATEGORIES = ["自动识别", "线上视频", "线上图片", "自拍图", "自拍视频", "露营视频", "露营图片", "图片文字翻译海报"]
+TAG_OPTIONS = ["#急", "#不急", "#上货", "#千羽", "#招财猫", "#小红书", "#带货用"]
 # =========================
 # 登录配置
 # =========================
@@ -127,12 +143,16 @@ LOGIN_COOKIE_DAYS = 7
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
 RECEIPT_EXTS = set(IMAGE_EXTS)
+EXCEL_DISABLED = True
+EXCEL_DISABLED_MESSAGE = "Excel module disabled (DB only mode)"
+EXCEL_RECOVERABLE_ERRORS = (EOFError, zipfile.BadZipFile, zlib.error, OSError, ValueError, ET.ParseError, KeyError)
 
 os.makedirs(UPLOAD_IMAGE_DIR, exist_ok=True)
 os.makedirs(UPLOAD_VIDEO_DIR, exist_ok=True)
 os.makedirs(ZIP_DIR, exist_ok=True)
 os.makedirs(THUMB_DIR, exist_ok=True)
 os.makedirs(RECEIPT_DIR, exist_ok=True)
+os.makedirs(POSTER_DIR, exist_ok=True)
 
 app = FastAPI(title="图片视频自动处理数据库版")
 
@@ -142,7 +162,7 @@ async def auth_middleware(request: Request, call_next):
 
     # iPhone 快捷指令的“获取 URL 内容”不会带 Safari 登录 Cookie。
     # 所以清单 txt 和实际媒体文件接口必须放行，否则快捷指令拿到的是登录页 HTML。
-    public_exact = {"/login", "/health"}
+    public_exact = {"/login", "/health", "/manifest.json", "/sw.js"}
     public_prefixes = (
         "/shortcut_list/",
         "/ios_save",
@@ -157,12 +177,44 @@ async def auth_middleware(request: Request, call_next):
 
 _lock = threading.Lock()
 _worker_running = False
+_image_lock = threading.Lock()
+_video_lock = threading.Lock()
+_image_worker_running = 0
+_video_worker_running = 0
+image_queue = []
+video_queue = []
 _last_run = {"status": "空闲", "time": "", "message": ""}
 
 TASK_HEADERS = [
     "日期", "任务分类", "图片/视频分量", "原视频链接", "图片链接", "本地图片路径",
     "商品名", "是否去除已有水印", "是否重新处理", "crf", "preset", "备注", "处理状态",
 ]
+
+
+class MemoryCell:
+    def __init__(self, value=None):
+        self.value = value
+
+
+class MemoryWorksheet:
+    """Minimal worksheet adapter for processor.process_row without touching Excel."""
+
+    def __init__(self, headers):
+        self._cells = {}
+        self.max_row = 2
+        self.max_column = len(headers)
+        for col, header in enumerate(headers, start=1):
+            self.cell(1, col, header)
+
+    def cell(self, row, column, value=None):
+        key = (int(row), int(column))
+        if key not in self._cells:
+            self._cells[key] = MemoryCell()
+        if value is not None:
+            self._cells[key].value = value
+            self.max_row = max(self.max_row, int(row))
+            self.max_column = max(self.max_column, int(column))
+        return self._cells[key]
 
 HISTORY_PATH_KEYS = [
     "成品视频路径（原视频）", "成品视频路径（无水印）", "成品视频路径（chibakanna）", "成品视频路径（招财猫）",
@@ -179,6 +231,8 @@ def is_history_output_path_key(key):
     if not k:
         return False
     if k in HISTORY_PATH_KEYS:
+        return True
+    if k in {"原视频路径", "原图片路径"}:
         return True
     if "路径" in k and ("成品视频" in k or "成品图片" in k or "文案" in k):
         return True
@@ -203,6 +257,206 @@ def safe_filename(name: str, default="file") -> str:
 
 def h(s):
     return str(s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+def normalize_tags(tags):
+    if tags is None:
+        raw = []
+    elif isinstance(tags, str):
+        raw = re.split(r"[\s,，]+", tags)
+    else:
+        try:
+            raw = list(tags)
+        except TypeError:
+            raw = []
+    out = []
+    for tag in raw:
+        value = str(tag or "").strip()
+        if not value:
+            continue
+        if not value.startswith("#"):
+            value = "#" + value
+        if value in TAG_OPTIONS and value not in out:
+            out.append(value)
+    return out
+
+def tags_to_db(tags):
+    return json.dumps(normalize_tags(tags), ensure_ascii=False)
+
+def tags_from_db(value):
+    if not value:
+        return []
+    try:
+        data = json.loads(value)
+        return normalize_tags(data)
+    except Exception:
+        return normalize_tags(value)
+
+def render_tag_picker(selected=None, name="tags", compact=False):
+    selected_set = set(normalize_tags(selected))
+    cls = "tag-picker compact" if compact else "tag-picker"
+    items = []
+    for tag in TAG_OPTIONS:
+        checked = " checked" if tag in selected_set else ""
+        items.append(f'<label><input type="checkbox" name="{h(name)}" value="{h(tag)}"{checked}> <span>{h(tag)}</span></label>')
+    return f'<div class="{cls}">' + "".join(items) + "</div>"
+
+def render_task_tags(task):
+    tags = tags_from_db(task.get("tags") if isinstance(task, dict) else "")
+    if not tags:
+        return ""
+    return '<div class="task-tags">' + "  ".join(f'<span>{h(tag)}</span>' for tag in tags) + "</div>"
+
+COPY_TEMPLATES = [
+    "这个{product}真的有点戳我，拿到手比图片还可爱，日常拍照也很出片～",
+    "最近被{product}可爱到，软乎乎的氛围感很足，放在桌上心情都会变好。",
+    "{product}属于一眼心动的小东西，细节不夸张但很耐看，送人自留都合适。",
+    "今天分享一个治愈系小可爱：{product}。颜色和造型都很日杂，随手拍都好看。",
+    "{product}这类小物真的很适合凑一套，精致又不占地方，收藏党很难不爱。",
+    "被{product}拿捏了，可爱但不幼稚，放包上/桌面上都很有存在感。",
+    "如果你也喜欢可爱小物，{product}可以看看，实物氛围比想象中更温柔。",
+    "{product}到手有惊喜，包装和细节都蛮加分的，是那种越看越喜欢的小物。",
+    "这款{product}很适合日常搭配，拍照有亮点，又不会显得太夸张。",
+    "今日份快乐来自{product}，小小一个但存在感很强，治愈感直接拉满。",
+    "{product}真的很适合喜欢日系杂货的姐妹，颜色舒服，细节也可爱。",
+    "看到{product}就觉得很有春夏感，轻轻松松就能把照片拍得很甜。",
+    "这次的{product}我愿意给高分，实物质感在线，拿来当小礼物也很讨喜。",
+    "{product}是那种不用费力就很好看的小物，日常使用也会有一点小确幸。",
+    "分享一个最近很喜欢的{product}，可爱值在线，细节也没有敷衍。",
+    "{product}太适合做随身小挂件/桌面小摆件了，每次看到都觉得心情变好。",
+    "喜欢可爱风的可以关注一下{product}，不是很浮夸，但足够有记忆点。",
+    "{product}这波真的很会，颜色、造型、氛围都刚刚好，拍照很容易出片。",
+    "入手{product}之后发现还挺百搭的，小小一个就能让日常多点可爱感。",
+    "今天的宝藏小物是{product}，治愈、可爱、好拍，属于看见就想收藏的类型。",
+    "{product}给人的感觉很轻松，日常晒图不刻意，却能一下子抓住视线。",
+    "这款{product}适合喜欢软萌氛围的人，细节甜甜的，但整体很干净。",
+]
+
+COPY_TEMPLATES_CAMP = [
+    "{product}很适合放进露营清单里，实用感在线，拍出来也有户外氛围。",
+    "这次看到{product}有点心动，露营、野餐、车载场景都能用得上。",
+    "{product}属于户外里很加分的小物，功能不复杂，但细节挺贴心。",
+    "如果最近在整理露营装备，{product}可以关注一下，轻便又不占位置。",
+    "{product}的户外感很自然，不用刻意摆拍，放进营地画面就很好看。",
+    "分享一个适合周末出门的{product}，实用和颜值都没有掉线。",
+    "{product}对露营新手也友好，带出去不会增加太多负担。",
+    "这类{product}就是用过才知道方便，收纳、布置、拍照都能派上用场。",
+]
+
+COPY_TEMPLATES_PRODUCT = [
+    "{product}这款看起来很适合日常使用，重点是细节干净，质感不廉价。",
+    "今天整理到{product}，属于实用度和颜值都比较稳的类型。",
+    "{product}不是那种只适合拍照的东西，实际使用场景也挺明确。",
+    "如果你在找同类产品，{product}可以列入备选，整体完成度不错。",
+    "{product}的卖点比较直观，适合想要省心入手的人。",
+    "这款{product}第一眼不夸张，但越看越顺眼，日常搭配也轻松。",
+    "分享一个近期看到的{product}，风格干净，实用性也比较强。",
+    "{product}适合送人也适合自留，包装和细节都比较讨喜。",
+]
+
+COPY_TEMPLATES_CUTE = COPY_TEMPLATES
+
+TRAD_TO_SIMP = str.maketrans({
+    "這": "这", "個": "个", "們": "们", "讓": "让", "會": "会", "愛": "爱", "開": "开", "關": "关",
+    "點": "点", "實": "实", "質": "质", "圖": "图", "種": "种", "風": "风", "寶": "宝", "貝": "贝",
+    "麗": "丽", "氣": "气", "適": "适", "興": "兴", "覺": "觉", "歡": "欢", "買": "买", "賣": "卖",
+    "與": "与", "後": "后", "還": "还", "滿": "满", "輕": "轻", "鬆": "松", "雜": "杂", "號": "号",
+    "臺": "台", "檔": "档", "裝": "装", "選": "选", "優": "优", "髮": "发", "貓": "猫", "療": "疗", "體": "体",
+})
+
+def to_simplified_cn(text):
+    value = str(text or "").translate(TRAD_TO_SIMP)
+    return value.replace(",", "，").replace(".", "。").replace("!", "！").replace("?", "？")
+
+def smart_copy_tags(product, source_text=""):
+    combined = f"{product} {source_text}".lower()
+    pool = []
+    def add(*items):
+        for item in items:
+            tag = item if str(item).startswith("#") else "#" + str(item)
+            if tag not in pool:
+                pool.append(tag)
+    if any(x in combined for x in ["三丽鸥", "sanrio", "hello", "kitty", "库洛米", "美乐蒂"]):
+        add("三丽鸥", "日本新品", "治愈系", "HelloKitty", "限定")
+    if any(x in combined for x in ["宝可梦", "pokemon", "皮卡丘"]):
+        add("宝可梦", "日本限定", "动漫周边", "可爱好物", "收藏")
+    if any(x in combined for x in ["扭蛋", "盲盒", "挂件", "钥匙扣"]):
+        add("扭蛋", "可爱挂件", "日本扭蛋", "收藏分享", "少女心")
+    if any(x in combined for x in ["护手霜", "香氛", "护理"]):
+        add("护手霜", "香氛好物", "手部护理", "随身好物", "精致生活")
+    if any(x in combined for x in ["露营", "户外", "camp"]):
+        add("露营好物", "户外装备", "露营生活", "小红书露营", "实用好物")
+    add("小红书好物", "日系杂货", "可爱好物", "治愈系", "日本新品", "少女心")
+    seed = int(hashlib.md5(str(product or "").encode("utf-8")).hexdigest()[:4], 16)
+    first = pool[:3]
+    rest = pool[3:]
+    if rest:
+        randomish = rest[seed % len(rest):] + rest[:seed % len(rest)]
+    else:
+        randomish = []
+    out = []
+    for tag in first + randomish:
+        if tag not in out:
+            out.append(tag)
+        if len(out) >= 5:
+            break
+    return " ".join(out)
+
+
+def copy_template_group(category="", product="", source_text=""):
+    combined = f"{category} {product} {source_text}".lower()
+    if any(x in combined for x in ["露营", "户外", "camp", "outdoor"]):
+        return "camp", COPY_TEMPLATES_CAMP, "户外也太会了吧"
+    if any(x in combined for x in ["三丽鸥", "sanrio", "hello kitty", "kitty", "库洛米", "美乐蒂", "可爱", "萌", "挂件", "盲盒", "扭蛋"]):
+        return "cute", COPY_TEMPLATES_CUTE, f"{product or '这个小物'}也太可爱了吧"
+    return "product", COPY_TEMPLATES_PRODUCT, f"{product or '这个好物'}值得看看"
+
+
+def build_local_copy_text(product, source_text="", previous_index=None, category=""):
+    product = str(product or "这个小可爱").strip()
+    group, templates, default_title = copy_template_group(category, product, source_text)
+    count = len(templates)
+    seed = int(hashlib.md5(f"{group}|{product}|{source_text}|{time.time_ns()}".encode("utf-8")).hexdigest()[:8], 16)
+    index = seed % count
+    if previous_index is not None and count > 1 and index == int(previous_index):
+        index = (index + 1) % count
+    title = default_title
+    if group == "camp":
+        title = f"{product}，露营氛围感拉满"
+    body = templates[index].format(product=product)
+    tags = smart_copy_tags(product, source_text)
+    text = f"标题：\n{title}\n\n正文：\n{body}\n\n话题：\n{tags}"
+    return to_simplified_cn(text), index
+
+
+def ai_generate_copy_text(task, product, source_text=""):
+    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        return ""
+    category = str(task.get("category") or "")
+    prompt = (
+        "请为小红书生成一条自然、不夸张的中文上架文案，包含标题、正文、话题。"
+        "要求：根据任务分类、商品名、来源标题/页面文字判断风格；露营户外要偏户外生活，商品类偏实用，可爱小物偏治愈。"
+        "不要固定模板，不要虚构具体价格。\n\n"
+        f"任务分类：{category}\n商品名：{product}\n来源信息：{source_text[:3000]}"
+    )
+    payload = {
+        "model": "deepseek-chat",
+        "messages": [
+            {"role": "system", "content": "你是小红书电商文案助手，输出简体中文。"},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.8,
+    }
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    try:
+        res = requests.post("https://api.deepseek.com/v1/chat/completions", headers=headers, json=payload, timeout=35)
+        res.raise_for_status()
+        text = str(res.json()["choices"][0]["message"]["content"] or "").strip()
+        if text:
+            return to_simplified_cn(text)
+    except Exception as exc:
+        logging.warning("AI 文案生成失败，使用本地模板：%s", exc)
+    return ""
 
 def make_login_token():
     raw = f"{WEB_USERNAME}:{WEB_PASSWORD}:{WEB_SECRET}"
@@ -366,6 +620,15 @@ def is_url(s):
     s = str(s or "").strip().lower()
     return s.startswith("http://") or s.startswith("https://")
 
+
+def is_rakuten_item_url(url: str):
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except Exception:
+        return False
+    host = parts.netloc.lower()
+    return host == "item.rakuten.co.jp" or host.endswith(".item.rakuten.co.jp")
+
 def guess_kind_from_url_or_file(text: str):
     lower = str(text or "").lower()
     ext = os.path.splitext(urlparse(lower).path)[1].lower()
@@ -394,7 +657,16 @@ def require_non_empty(value, message):
         raise HTTPException(status_code=400, detail=message)
     return str(value or "").strip()
 
-URL_RE = re.compile(r"https?://[^\s\]\)）＞>]+", re.I)
+URL_RE = re.compile(r"https?://[^\s\]\)）＞>\"'「」]+", re.I)
+
+
+def clean_shared_url(value: str):
+    url = str(value or "").strip().strip("。,.，、")
+    if not url:
+        return ""
+    if is_instagram_post_url(url):
+        return clean_instagram_tracking_url(url)
+    return url
 
 def split_share_blocks(text_value: str):
     """把整段分享文案解析成任务块。
@@ -428,7 +700,7 @@ def split_share_blocks(text_value: str):
         urls = URL_RE.findall(block)
         if not urls:
             continue
-        url = urls[0].strip()
+        url = clean_shared_url(urls[0])
         title_part = block.replace(url, " ")
         # 去掉分享平台常见噪音，保留商品标题。
         lines = []
@@ -445,7 +717,8 @@ def split_share_blocks(text_value: str):
             lines.append(s)
         title = " ".join(lines).strip()
         title = re.sub(r"\s+", " ", title)
-        items.append({"url": url, "title": title})
+        if url:
+            items.append({"url": url, "title": title})
     return items
 
 
@@ -473,6 +746,7 @@ def is_instagram_post_url(url: str):
 _INSTAGRAM_TITLE_CACHE = {}
 _INSTAGRAM_MEDIA_KIND_CACHE = {}
 IG_DEBUG_DIR = PROJECT_ROOT / "debug" / "ig"
+DEFAULT_IG_COOKIE_FILE = PROJECT_ROOT / "ig_cookies.txt"
 IG_INCOMPLETE_HINT = "Instagram 未返回完整carousel图片，建议配置IG_COOKIE_FILE cookies.txt后重试。"
 IG_HIDDEN_IMAGE_HINT = "Instagram已返回carousel结构但隐藏图片URL，需更新API fallback或手动下载图片。"
 INSTAGRAM_WEB_APP_ID = "936619743392459"
@@ -532,7 +806,25 @@ def _clean_instagram_media_url(value):
 def _instagram_media_dedup_key(url, media_id=""):
     if str(media_id or "").strip():
         return ("media_id", str(media_id).strip())
-    return ("full_url", _clean_instagram_media_url(url))
+    parsed = urlsplit(_clean_instagram_media_url(url))
+    return ("normalized_url", urlunsplit((parsed.scheme or "https", parsed.netloc.lower(), parsed.path, "", "")))
+
+
+def _instagram_best_display_resource(node):
+    resources = node.get("display_resources") if isinstance(node.get("display_resources"), list) else []
+    best = None
+    for item in resources:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("src") or item.get("url")
+        if not url:
+            continue
+        width = int(item.get("config_width") or item.get("width") or 0)
+        height = int(item.get("config_height") or item.get("height") or 0)
+        score = width * height
+        if best is None or score > best[0]:
+            best = (score, url, width, height)
+    return best or (0, "", 0, 0)
 
 
 def _nested_first(value, *path):
@@ -605,13 +897,15 @@ def extract_instagram_media_items_from_data(data, log_items=True):
                 ("yt-dlp formats[0].url", next((fmt.get("url") for fmt in node.get("formats", []) if isinstance(fmt, dict) and str(fmt.get("vcodec") or "none").lower() not in {"", "none"}), "") if group_source == "yt-dlp entry" and isinstance(node.get("formats"), list) else ""),
             ]
         else:
+            best_resource = _instagram_best_display_resource(node)
             candidates = [
+                ("display_resources.max", best_resource[1]),
                 ("display_url", node.get("display_url")),
                 ("shortcode_media.display_url", _nested_first(node, "shortcode_media", "display_url")),
                 ("image_versions2.candidates[0].url", _nested_first(node, "image_versions2", "candidates", 0, "url")),
-                ("thumbnail_src", node.get("thumbnail_src")),
                 ("yt-dlp entry.url", node.get("url") if group_source == "yt-dlp entry" else ""),
                 ("yt-dlp entry.thumbnail", node.get("thumbnail") if group_source == "yt-dlp entry" else ""),
+                ("thumbnail_src", node.get("thumbnail_src")),
             ]
 
         source_field = ""
@@ -639,13 +933,17 @@ def extract_instagram_media_items_from_data(data, log_items=True):
                 queued.append({
                     "index": index, "media_type": media_type, "source_field": source_field,
                     "url": candidate, "media_id": str(media_id or ""),
+                    "width": int(best_resource[2]) if not is_video and source_field == "display_resources.max" else int(node.get("width") or node.get("original_width") or 0),
+                    "height": int(best_resource[3]) if not is_video and source_field == "display_resources.max" else int(node.get("height") or node.get("original_height") or 0),
                 })
         if skip_reason:
             reasons[skip_reason] = reasons.get(skip_reason, 0) + 1
         if log_items:
             logging.info(
-                "Instagram carousel item index=%s media_type=%s source_field=%s url=%s queued=%s skip_reason=%s duplicate_of=%s",
-                index, media_type, source_field or group_source, candidate[:80], queued_flag, skip_reason, duplicate_of,
+                "Instagram carousel item index=%s type=%s source_field=%s size=%sx%s url=%s queued=%s skip_reason=%s duplicate_of=%s",
+                index, media_type, source_field or group_source,
+                (queued[-1].get("width") if queued_flag else 0), (queued[-1].get("height") if queued_flag else 0),
+                candidate[:80], queued_flag, skip_reason, duplicate_of,
             )
 
     if log_items:
@@ -742,9 +1040,10 @@ def _instagram_expected_count_from_url(url):
 
 def _instagram_cookie_config():
     configured = "IG_COOKIE_FILE" in os.environ
-    cookie_file = str(os.getenv("IG_COOKIE_FILE") or "").strip()
+    cookie_file = str(os.getenv("IG_COOKIE_FILE") or "").strip() or str(DEFAULT_IG_COOKIE_FILE)
     usable = bool(cookie_file and os.path.isfile(cookie_file))
-    logging.info("Instagram using_cookie_file=%s", str(usable).lower())
+    cookie_mode = "file" if usable else "browser"
+    logging.info("Instagram cookie_file_path=%s exists=%s cookie_mode=%s", cookie_file, str(usable).lower(), cookie_mode)
     if configured and not usable:
         detail = cookie_file or "<empty>"
         logging.warning("Instagram IG_COOKIE_FILE不存在或不是文件：%s；将不读取Edge/Chrome cookies数据库。", detail)
@@ -755,8 +1054,6 @@ def build_instagram_ytdlp_commands(base_cmd, base_url):
     configured, cookie_file, usable = _instagram_cookie_config()
     if usable:
         return [(list(base_cmd) + ["--cookies", cookie_file, base_url], f"file:{cookie_file}")]
-    if configured:
-        return [(list(base_cmd) + [base_url], "none")]
 
     commands = []
     preferred_browser = str(os.getenv("YT_DLP_COOKIES_FROM_BROWSER") or "").strip()
@@ -922,6 +1219,47 @@ def merge_instagram_media_items(ytdlp_items, api_items):
     return deduped
 
 
+def dedupe_instagram_media_items_by_download_hash(items, page_url=""):
+    seen_keys = {}
+    seen_hashes = {}
+    out = []
+    skipped = 0
+    downloaded = 0
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": page_url or "https://www.instagram.com/"}
+    for item in items or []:
+        url = item.get("url") or ""
+        key = _instagram_media_dedup_key(url, item.get("media_id") or "")
+        if key in seen_keys:
+            skipped += 1
+            logging.info("Instagram carousel duplicate skip index=%s reason=normalized/media_id duplicate_of=%s", item.get("index"), seen_keys[key])
+            continue
+        seen_keys[key] = item.get("index")
+        try:
+            res = requests.get(url, headers=headers, timeout=25)
+            res.raise_for_status()
+            content = res.content or b""
+            if content:
+                downloaded += 1
+                digest = hashlib.sha256(content).hexdigest()
+                if digest in seen_hashes:
+                    skipped += 1
+                    logging.info("Instagram carousel duplicate skip index=%s reason=download_hash duplicate_of=%s", item.get("index"), seen_hashes[digest])
+                    continue
+                seen_hashes[digest] = item.get("index")
+        except Exception as exc:
+            logging.warning("Instagram carousel hash probe failed index=%s url=%s error=%s", item.get("index"), url[:80], exc)
+        out.append(item)
+        logging.info(
+            "Instagram carousel selected type=%s index=%s size=%sx%s source=%s url=%s",
+            item.get("media_type"), item.get("index"), item.get("width") or 0, item.get("height") or 0, item.get("source_field") or "", url[:120],
+        )
+    logging.info(
+        "Instagram carousel_count=%s downloaded_count=%s skipped_duplicate_count=%s",
+        len(items or []), downloaded, skipped,
+    )
+    return out
+
+
 def probe_instagram_sidecar_count(url: str):
     """Try to read the real number of images in an Instagram carousel.
 
@@ -996,6 +1334,7 @@ def extract_instagram_image_urls(url: str, expected_media_count=None):
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126 Safari/537.36"
     base_cmd = [
         sys.executable, "-m", "yt_dlp", "--skip-download", "--dump-single-json", "--no-warnings",
+        "--no-update",
         "--yes-playlist", "--retries", "3", "--fragment-retries", "3", "--user-agent", user_agent,
     ]
     commands = build_instagram_ytdlp_commands(base_cmd, base_url)
@@ -1014,7 +1353,8 @@ def extract_instagram_image_urls(url: str, expected_media_count=None):
     raw_entries_count = 0
     raw_null_entries = 0
     all_candidates = {"yt_dlp": [], "html_fallback": [], "api_fallback": [], "selected": []}
-    logging.info("Instagram original_url=%s normalized_url=%s yt_dlp_version=%s", original_url, base_url, yt_dlp_version)
+    shortcode = _instagram_shortcode(base_url)
+    logging.info("Instagram shortcode=%s original_url=%s normalized_url=%s yt_dlp_version=%s", shortcode, original_url, base_url, yt_dlp_version)
 
     for cmd, cookie_mode in commands:
         try:
@@ -1040,8 +1380,8 @@ def extract_instagram_image_urls(url: str, expected_media_count=None):
                 raw_entries_count = entries_count
                 raw_null_entries = null_entries
             logging.info(
-                "Instagram yt-dlp_success=%s cookies=%s entries_count=%s extracted_media_count=%s error_detail=%s",
-                proc.returncode == 0, cookie_mode, entries_count, len(media_items), (proc.stderr or "").strip(),
+                "Instagram shortcode=%s normalized_url=%s yt-dlp_success=%s cookies=%s entry_count=%s extracted_media_count=%s error_detail=%s",
+                shortcode, base_url, proc.returncode == 0, cookie_mode, entries_count, len(media_items), (proc.stderr or "").strip(),
             )
             if len(media_items) > len(best_items):
                 best_items = media_items
@@ -1053,7 +1393,7 @@ def extract_instagram_image_urls(url: str, expected_media_count=None):
                 errors.append(f"cookies={cookie_mode}: {detail}")
         except Exception as exc:
             errors.append(f"cookies={cookie_mode}: {exc}")
-            logging.warning("Instagram yt-dlp_success=False cookies=%s entries_count=0 extracted_media_count=0 error_detail=%s", cookie_mode, exc)
+            logging.warning("Instagram shortcode=%s normalized_url=%s yt-dlp_success=False cookies=%s entry_count=0 extracted_media_count=0 error_detail=%s", shortcode, base_url, cookie_mode, exc)
 
     fallback_best = []
     for page_url in (base_url, base_url.rstrip("/") + "/embed/captioned/"):
@@ -1114,6 +1454,8 @@ def extract_instagram_image_urls(url: str, expected_media_count=None):
         cookie_errors = [error for error in errors if "cookies=browser:" in error or "cookies=file:" in error]
         if best_source == "yt-dlp:none" and cookie_errors:
             logging.warning("Instagram cookies不可用，yt-dlp无登录结果可能不完整：%s", " | ".join(cookie_errors))
+        before_dedupe_count = len(best_items)
+        best_items = dedupe_instagram_media_items_by_download_hash(best_items, page_url=base_url)
         for index, item in enumerate(best_items, 1):
             media_url = item["url"]
             _INSTAGRAM_MEDIA_KIND_CACHE[media_url] = "视频" if item["media_type"] == "video" else "图片"
@@ -1128,8 +1470,9 @@ def extract_instagram_image_urls(url: str, expected_media_count=None):
             debug_paths = _save_instagram_debug(_instagram_shortcode(base_url), raw_ytdlp, raw_html, all_candidates)
             logging.warning("%s debug_paths=%s", IG_INCOMPLETE_HINT, json.dumps(debug_paths, ensure_ascii=False))
         logging.info(
-            "Instagram normalized_url=%s expected_media_count=%s extracted_media_count=%s queued_media_count=%s downloaded_media_count=0 skipped_media_count=0 source=%s skipped_reasons={} error_detail=%s",
-            base_url, expected_media_count if expected_media_count is not None else "unknown", len(best_items), len(best_items), best_source, " | ".join(errors),
+            "Instagram shortcode=%s normalized_url=%s carousel_count=%s entry_count=%s downloaded_count=%s failed_count=%s source=%s error_detail=%s",
+            shortcode, base_url, expected_media_count if expected_media_count is not None else before_dedupe_count,
+            raw_entries_count or before_dedupe_count, len(best_items), max(0, before_dedupe_count - len(best_items)), best_source, " | ".join(errors),
         )
         return [item["url"] for item in best_items]
 
@@ -1164,7 +1507,7 @@ def expand_instagram_image_items(items, category: str):
     for item in items or []:
         url = str(item.get("url") or "").strip()
         title = str(item.get("title") or "").strip()
-        if cat == "线上图片" and is_instagram_post_url(url):
+        if is_instagram_post_url(url):
             base_url = normalize_instagram_url(url)
             if base_url in seen_posts:
                 continue
@@ -1173,12 +1516,23 @@ def expand_instagram_image_items(items, category: str):
             base_title = title or _INSTAGRAM_TITLE_CACHE.get(base_url) or instagram_shortcode_title(base_url)
             if image_urls:
                 total = len(image_urls)
+                image_count = sum(1 for value in image_urls if (_INSTAGRAM_MEDIA_KIND_CACHE.get(value) or guess_kind_from_url_or_file(value)) == "图片")
+                video_count = sum(1 for value in image_urls if (_INSTAGRAM_MEDIA_KIND_CACHE.get(value) or guess_kind_from_url_or_file(value)) == "视频")
+                logging.info(
+                    "Instagram expand source=online_image shortcode=%s normalized_url=%s raw_count=%s image_count=%s video_count=%s downloaded_count=%s skipped_count=0",
+                    _instagram_shortcode(base_url), base_url, total, image_count, video_count, total,
+                )
                 for i, image_url in enumerate(image_urls, 1):
+                    media_kind = _INSTAGRAM_MEDIA_KIND_CACHE.get(image_url) or guess_kind_from_url_or_file(image_url)
+                    logging.info(
+                        "Instagram expand item source=online_image shortcode=%s index=%s type=%s url=%s local_path= error=",
+                        _instagram_shortcode(base_url), i, media_kind, image_url,
+                    )
                     out.append({
                         "url": image_url,
                         "title": f"{base_title} {i:02d}_{total:02d}",
                         "source_url": item.get("source_url") or base_url,
-                        "media_kind": _INSTAGRAM_MEDIA_KIND_CACHE.get(image_url) or guess_kind_from_url_or_file(image_url),
+                        "media_kind": media_kind,
                     })
                 continue
             item = dict(item)
@@ -1187,8 +1541,48 @@ def expand_instagram_image_items(items, category: str):
     return out
 
 
+def dedupe_image_urls_by_download_hash(image_urls, page_url="", max_items=RAKUTEN_MULTI_IMAGE_LIMIT):
+    normalized_seen = set()
+    content_seen = set()
+    unique = []
+    downloaded_count = 0
+    duplicate_skipped_count = 0
+    raw_count = len(image_urls or [])
+    for image_url in image_urls or []:
+        normalized_url = normalize_extracted_image_url(image_url)
+        logging.info("Rakuten image candidate source=%s normalized_url=%s", image_url, normalized_url)
+        if not normalized_url or normalized_url in normalized_seen:
+            duplicate_skipped_count += 1
+            continue
+        normalized_seen.add(normalized_url)
+        try:
+            response = requests.get(image_url, headers={"User-Agent": "Mozilla/5.0", "Referer": page_url or image_url}, timeout=25)
+            response.raise_for_status()
+            content = response.content or b""
+            if not content:
+                continue
+            downloaded_count += 1
+            digest = hashlib.sha256(content).hexdigest()
+            if digest in content_seen:
+                duplicate_skipped_count += 1
+                logging.info("Rakuten image duplicate_by_hash source=%s normalized_url=%s", image_url, normalized_url)
+                continue
+            content_seen.add(digest)
+            unique.append(image_url)
+        except Exception as exc:
+            logging.warning("Rakuten image hash dedupe skipped url=%s error=%s", image_url, exc)
+            unique.append(image_url)
+        if len(unique) >= int(max_items or RAKUTEN_MULTI_IMAGE_LIMIT):
+            break
+    logging.info(
+        "Rakuten image dedupe raw_count=%s normalized_count=%s downloaded_count=%s duplicate_skipped_count=%s",
+        raw_count, len(normalized_seen), downloaded_count, duplicate_skipped_count,
+    )
+    return unique
+
+
 def expand_online_page_image_items(items, category: str):
-    """Rakuten 多图实验；默认关闭，避免普通商品页误展开几十个任务。"""
+    """展开 Rakuten 商品页主图/详情图为多条图片任务。"""
     if str(category or "").strip() != "线上图片":
         return items
     out = []
@@ -1197,7 +1591,7 @@ def expand_online_page_image_items(items, category: str):
         title = str(item.get("title") or "").strip()
         if (
             not ENABLE_RAKUTEN_MULTI_IMAGE
-            or "rakuten" not in url.lower()
+            or not is_rakuten_item_url(url)
             or not url
             or is_instagram_post_url(url)
             or os.path.splitext(urlparse(url).path)[1].lower() in IMAGE_EXTS
@@ -1206,11 +1600,12 @@ def expand_online_page_image_items(items, category: str):
             continue
         try:
             image_urls = extract_image_urls_from_page(url, limit=60)
-        except Exception:
+        except Exception as exc:
+            logging.warning("Rakuten 商品页图片解析失败 url=%s error=%s", url, exc)
             image_urls = []
-        blocked = ("banner", "logo", "ranking", "rank", "review", "coupon", "recommend")
+        blocked = ("banner", "logo", "ranking", "rank", "review", "coupon", "recommend", "button", "tracking", "pixel")
         image_urls = [u for u in image_urls if not any(word in u.lower() for word in blocked)]
-        image_urls = image_urls[:RAKUTEN_MULTI_IMAGE_LIMIT]
+        image_urls = dedupe_image_urls_by_download_hash(image_urls, page_url=url, max_items=RAKUTEN_MULTI_IMAGE_LIMIT)
         if len(image_urls) <= 1:
             out.append(item)
             continue
@@ -1267,7 +1662,19 @@ def init_db():
             history_task_id TEXT,
             import_key TEXT,
             output_json TEXT,
-            thumbnail_path TEXT
+            thumbnail_path TEXT,
+            tags TEXT,
+            copy_text TEXT,
+            copy_text_updated_at TEXT,
+            copy_template_index INTEGER,
+            audio_text_original TEXT,
+            audio_text_zh TEXT,
+            audio_text_lang TEXT,
+            audio_text_status TEXT,
+            audio_text_error TEXT,
+            audio_text_updated_at TEXT,
+            audio_text_source TEXT,
+            audio_text_is_music_only INTEGER DEFAULT 0
         )
         """)
 
@@ -1297,6 +1704,18 @@ def init_db():
             "import_key": "TEXT",
             "output_json": "TEXT",
             "thumbnail_path": "TEXT",
+            "tags": "TEXT",
+            "copy_text": "TEXT",
+            "copy_text_updated_at": "TEXT",
+            "copy_template_index": "INTEGER",
+            "audio_text_original": "TEXT",
+            "audio_text_zh": "TEXT",
+            "audio_text_lang": "TEXT",
+            "audio_text_status": "TEXT",
+            "audio_text_error": "TEXT",
+            "audio_text_updated_at": "TEXT",
+            "audio_text_source": "TEXT",
+            "audio_text_is_music_only": "INTEGER DEFAULT 0",
         }
         for col, typ in missing_cols.items():
             if col not in cols:
@@ -1309,6 +1728,20 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_product ON tasks(product_name_detected, product_name_input)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_import_key ON tasks(import_key)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tags ON tasks(tags)")
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id INTEGER,
+            created_at TEXT,
+            product_name TEXT,
+            status TEXT,
+            quantity INTEGER DEFAULT 1,
+            message TEXT,
+            read_at TEXT
+        )
+        """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_read ON notifications(read_at, id)")
         conn.execute("""
         CREATE TABLE IF NOT EXISTS receipts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1361,7 +1794,7 @@ def init_db():
             conn.execute("ALTER TABLE receipts ADD COLUMN preprocessed_image_path TEXT")
         conn.commit()
 
-def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None, source_url=""):
+def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None, source_url="", tags=None):
     init_db()
     batch_id = batch_id or uuid.uuid4().hex[:10]
     category = normalize_category(category, media_kind, source)
@@ -1369,11 +1802,16 @@ def create_task(category, media_kind, source_type, source, product_name="", crf=
         cur = conn.execute("""
         INSERT INTO tasks
         (batch_id, category, media_kind, source_type, source, source_url, product_name_input, product_name_detected,
-         status, error, created_at, started_at, finished_at, crf, preset, note, history_seq, history_task_id, import_key, output_json, thumbnail_path)
-        VALUES (?, ?, ?, ?, ?, ?, ?, '', '等待中', '', ?, '', '', ?, ?, ?, '', '', NULL, '{}', '')
-        """, (batch_id, category, media_kind, source_type, source, source_url or (source if is_url(source) else ""), product_name, now_str(), crf, preset, note))
+         status, error, created_at, started_at, finished_at, crf, preset, note, history_seq, history_task_id, import_key, output_json, thumbnail_path, tags)
+        VALUES (?, ?, ?, ?, ?, ?, ?, '', '等待中', '', ?, '', '', ?, ?, ?, '', '', NULL, '{}', '', ?)
+        """, (batch_id, category, media_kind, source_type, source, source_url or (source if is_url(source) else ""), product_name, now_str(), crf, preset, note, tags_to_db(tags)))
         conn.commit()
-        return cur.lastrowid
+        task_id = cur.lastrowid
+    try:
+        (image_queue if media_kind == "图片" else video_queue).append(task_id)
+    except Exception:
+        pass
+    return task_id
 
 def update_task(task_id, **kwargs):
     if not kwargs:
@@ -1383,6 +1821,45 @@ def update_task(task_id, **kwargs):
     sql = "UPDATE tasks SET " + ", ".join([f"{k}=?" for k in keys]) + " WHERE id=?"
     with db_connect() as conn:
         conn.execute(sql, values + [task_id])
+        conn.commit()
+
+
+def get_task_by_id(task_id):
+    init_db()
+    with db_connect() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+    return dict(row) if row else None
+
+
+def create_notification(task, status, quantity=1, error=""):
+    try:
+        init_db()
+        product = task_display_product_name(task) if isinstance(task, dict) else ""
+        created = str(task.get("created_at") or "") if isinstance(task, dict) else ""
+        message = f"上传时间：{created or now_str()}｜商品名：{product or '未命名'}｜{status}｜数量：{int(quantity or 1)}"
+        if error:
+            message += f"｜{str(error)[:300]}"
+        with db_connect() as conn:
+            conn.execute(
+                "INSERT INTO notifications (task_id, created_at, product_name, status, quantity, message, read_at) VALUES (?, ?, ?, ?, ?, ?, '')",
+                (int(task.get("id") or 0) if isinstance(task, dict) else 0, now_str(), product, status, int(quantity or 1), message),
+            )
+            conn.commit()
+    except Exception as exc:
+        logging.warning("写入通知失败：%s", exc)
+
+def notification_summary(limit=20):
+    init_db()
+    with db_connect() as conn:
+        unread = conn.execute("SELECT COUNT(*) c FROM notifications WHERE COALESCE(read_at,'')=''" ).fetchone()
+        rows = conn.execute("SELECT * FROM notifications ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+    return {"unread": int(unread["c"] if unread else 0), "items": [dict(r) for r in rows]}
+
+def mark_notifications_read():
+    init_db()
+    with db_connect() as conn:
+        conn.execute("DELETE FROM notifications WHERE COALESCE(read_at,'')<>''")
+        conn.execute("DELETE FROM notifications WHERE COALESCE(read_at,'')=''")
         conn.commit()
 
 def _normalized_file_path(value):
@@ -1616,12 +2093,25 @@ def cleanup_old_trash(days=7):
             failed.append(f"{entry['name']}: {exc}")
     return removed, failed
 
-def get_next_waiting_task():
+def get_next_waiting_task(media_kind=None):
     with db_connect() as conn:
-        row = conn.execute("SELECT * FROM tasks WHERE status='等待中' ORDER BY id ASC LIMIT 1").fetchone()
+        if media_kind:
+            row = conn.execute("SELECT * FROM tasks WHERE status='等待中' AND media_kind=? ORDER BY id ASC LIMIT 1", (media_kind,)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM tasks WHERE status='等待中' ORDER BY id ASC LIMIT 1").fetchone()
         return dict(row) if row else None
 
-def query_tasks(q="", status="", category="", limit=80, only_active=False):
+def _append_tag_filter(where, args, selected_tags):
+    tags = normalize_tags(selected_tags)
+    if not tags:
+        return
+    parts = []
+    for tag in tags:
+        parts.append("tags LIKE ?")
+        args.append(f"%{tag}%")
+    where.append("(" + " OR ".join(parts) + ")")
+
+def query_tasks(q="", status="", category="", limit=80, only_active=False, selected_tags=None):
     init_db()
     where = ["COALESCE(status,'')<>'已删除'"]
     args = []
@@ -1637,6 +2127,7 @@ def query_tasks(q="", status="", category="", limit=80, only_active=False):
     if category:
         where.append("category=?")
         args.append(category)
+    _append_tag_filter(where, args, selected_tags)
     sql = "SELECT * FROM tasks"
     if where:
         sql += " WHERE " + " AND ".join(where)
@@ -1655,13 +2146,63 @@ def task_counts():
 # =========================
 # Excel桥接
 # =========================
+def log_excel_disabled():
+    logging.info(EXCEL_DISABLED_MESSAGE)
+
+
 def get_header_map(ws):
     return {str(ws.cell(row=1, column=c).value).strip(): c for c in range(1, ws.max_column + 1) if ws.cell(row=1, column=c).value}
 
+
+def backup_broken_excel_file(path, reason):
+    log_excel_disabled()
+    return ""
+    if not os.path.exists(path):
+        return ""
+    root, ext = os.path.splitext(path)
+    backup_path = f"{root}.broken_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext or '.xlsx'}"
+    try:
+        shutil.copy2(path, backup_path)
+        logging.warning("Excel损坏已备份。path=%s error_type=%s error=%s backup=%s", path, type(reason).__name__, reason, backup_path)
+        return backup_path
+    except Exception as exc:
+        logging.warning("Excel损坏备份失败。path=%s error_type=%s error=%s backup_error=%s", path, type(reason).__name__, reason, exc)
+        return ""
+
+
+def create_task_excel_template():
+    log_excel_disabled()
+    return
+    wb = Workbook()
+    try:
+        ws = wb.active
+        ws.title = SHEET_NAME
+        for i, hh in enumerate(TASK_HEADERS, start=1):
+            ws.cell(row=1, column=i, value=hh)
+        tmp = os.path.join(os.path.dirname(TASK_EXCEL), f".{os.path.basename(TASK_EXCEL)}.{os.getpid()}.tmp")
+        wb.save(tmp)
+        os.replace(tmp, TASK_EXCEL)
+    finally:
+        wb.close()
+
+
 def ensure_task_excel():
+    log_excel_disabled()
+    return
     os.makedirs(os.path.dirname(TASK_EXCEL), exist_ok=True)
     if os.path.exists(TASK_EXCEL):
-        wb = load_workbook(TASK_EXCEL)
+        try:
+            if os.path.getsize(TASK_EXCEL) < 128:
+                backup = backup_broken_excel_file(TASK_EXCEL, "file too small")
+                create_task_excel_template()
+                logging.warning("Web任务Excel已重建。path=%s backup=%s rebuilt=True", TASK_EXCEL, backup)
+                return
+            wb = load_workbook(TASK_EXCEL)
+        except EXCEL_RECOVERABLE_ERRORS as exc:
+            backup = backup_broken_excel_file(TASK_EXCEL, exc)
+            create_task_excel_template()
+            logging.warning("Web任务Excel已重建。path=%s error_type=%s backup=%s rebuilt=True", TASK_EXCEL, type(exc).__name__, backup)
+            return
         try:
             ws = wb[SHEET_NAME] if SHEET_NAME in wb.sheetnames else wb.active
             ws.title = SHEET_NAME
@@ -1669,19 +2210,17 @@ def ensure_task_excel():
             for hh in TASK_HEADERS:
                 if hh not in hm:
                     ws.cell(row=1, column=ws.max_column + 1, value=hh)
-            wb.save(TASK_EXCEL)
+            tmp = os.path.join(os.path.dirname(TASK_EXCEL), f".{os.path.basename(TASK_EXCEL)}.{os.getpid()}.tmp")
+            wb.save(tmp)
+            os.replace(tmp, TASK_EXCEL)
         finally:
             wb.close()
         return
-    wb = Workbook()
-    ws = wb.active
-    ws.title = SHEET_NAME
-    for i, hh in enumerate(TASK_HEADERS, start=1):
-        ws.cell(row=1, column=i, value=hh)
-    wb.save(TASK_EXCEL)
-    wb.close()
+    create_task_excel_template()
 
 def clear_task_excel_and_write_one(task):
+    log_excel_disabled()
+    return
     ensure_task_excel()
     wb = load_workbook(TASK_EXCEL)
     try:
@@ -1716,6 +2255,8 @@ def clear_task_excel_and_write_one(task):
 
 
 def clear_task_excel_and_write_many(tasks):
+    log_excel_disabled()
+    return
     """把多个图片任务一次写入 Excel，让核心处理程序一次性处理，减少反复启动时间。"""
     ensure_task_excel()
     wb = load_workbook(TASK_EXCEL)
@@ -1752,19 +2293,27 @@ def clear_task_excel_and_write_many(tasks):
         wb.close()
 
 def safe_load_workbook_retry(path, read_only=True, data_only=True, retries=10, delay=0.45):
+    log_excel_disabled()
+    return None
     last = None
     for _ in range(retries):
         try:
             return load_workbook(path, read_only=read_only, data_only=data_only)
-        except (zipfile.BadZipFile, PermissionError, OSError) as e:
+        except EXCEL_RECOVERABLE_ERRORS as e:
             last = e
             time.sleep(delay)
     raise last
 
 def read_history_all():
+    log_excel_disabled()
+    return []
     if not os.path.exists(HISTORY_EXCEL):
         return []
-    wb = safe_load_workbook_retry(HISTORY_EXCEL, read_only=True, data_only=True)
+    try:
+        wb = safe_load_workbook_retry(HISTORY_EXCEL, read_only=True, data_only=True)
+    except EXCEL_RECOVERABLE_ERRORS as exc:
+        logging.warning("历史 Excel 读取失败，暂不阻断队列：%s", exc)
+        return []
     try:
         ws = wb[HISTORY_SHEET_NAME] if HISTORY_SHEET_NAME in wb.sheetnames else wb.active
         it = ws.iter_rows(values_only=True)
@@ -1781,6 +2330,27 @@ def read_history_all():
     finally:
         wb.close()
 
+
+def history_count_safe():
+    log_excel_disabled()
+    return 0
+    try:
+        return len(read_history_all()) if os.path.exists(HISTORY_EXCEL) else 0
+    except Exception as exc:
+        logging.warning("历史 Excel 计数失败，暂按 0 处理：%s", exc)
+        return 0
+
+
+def friendly_processor_error(text):
+    value = str(text or "").strip()
+    if HISTORY_EXCEL_REBUILT_MESSAGE in value:
+        return HISTORY_EXCEL_REBUILT_MESSAGE
+    if "Traceback (most recent call last)" in value:
+        if "rakuten" in value.lower() or "item.rakuten.co.jp" in value.lower():
+            return "乐天商品页图片解析失败，请确认链接可访问后重试。"
+        return value.splitlines()[-1][:300] if value.splitlines() else "处理失败，请查看日志。"
+    return value[:3000]
+
 def collect_outputs_from_history(row):
     outputs = {}
     # 以前只收固定几列，导致 9:16 / 3:4 等新规格视频没有进入数据库。
@@ -1789,8 +2359,367 @@ def collect_outputs_from_history(row):
         if not is_history_output_path_key(k):
             continue
         if p and isinstance(p, str) and path_exists(p):
-            outputs[str(k)] = p
+                outputs[str(k)] = p
     return outputs
+
+
+def _readable_video_path(path):
+    real = physical_path(path)
+    return bool(real and os.path.isfile(real) and os.access(real, os.R_OK) and is_video_file(real))
+
+
+def latest_video_in_task_dirs(task, outputs):
+    roots = []
+    for path in list((outputs or {}).values()) + [task.get("source"), task.get("source_url")]:
+        if not path:
+            continue
+        real = physical_path(path)
+        if os.path.isfile(real):
+            roots.append(os.path.dirname(real))
+        elif os.path.isdir(real):
+            roots.append(real)
+    marker_values = [
+        str(task.get("history_task_id") or "").strip(),
+        str(task.get("id") or "").strip(),
+        str(task.get("product_name_detected") or task.get("product_name_input") or "").strip(),
+    ]
+    candidates = []
+    seen_roots = set()
+    for root in roots:
+        root = os.path.abspath(root)
+        if root in seen_roots or not os.path.isdir(root):
+            continue
+        seen_roots.add(root)
+        try:
+            for dirpath, _, files in os.walk(root):
+                for name in files:
+                    path = os.path.join(dirpath, name)
+                    if not _readable_video_path(path):
+                        continue
+                    score = os.path.getmtime(path)
+                    lower = path.lower()
+                    if any(marker and marker.lower() in lower for marker in marker_values):
+                        score += 10_000_000_000
+                    candidates.append((score, path))
+        except Exception as exc:
+            logging.warning("扫描任务输出目录视频失败 root=%s error=%s", root, exc)
+    if not candidates:
+        return ""
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def video_path_candidates_for_task(task, outputs):
+    candidates = []
+    task = task or {}
+    outputs = outputs or {}
+    ordered_task_keys = [
+        "video_path", "original_video_path", "processed_video_path",
+        "no_watermark_video_path", "kanna_video_path", "luckycat_video_path",
+        "source",
+    ]
+    for key in ordered_task_keys:
+        value = task.get(key)
+        if value:
+            candidates.append((f"task.{key}", value))
+    ordered_output_keys = [
+        "video_path", "original_video_path", "processed_video_path",
+        "no_watermark_video_path", "kanna_video_path", "luckycat_video_path",
+        "原视频路径", "成品视频路径（原视频）", "成品视频路径（无水印）",
+        "成品视频路径（chibakanna）", "成品视频路径（招财猫）",
+        "成品视频路径（无水印_9比16）", "成品视频路径（无水印_3比4）",
+        "成品视频路径（chibakanna_9比16）", "成品视频路径（chibakanna_3比4）",
+        "成品视频路径（招财猫_9比16）", "成品视频路径（招财猫_3比4）",
+    ]
+    for key in ordered_output_keys:
+        value = outputs.get(key)
+        if value:
+            candidates.append((f"outputs.{key}", value))
+    for key, value in outputs.items():
+        if value and "视频" in str(key):
+            candidates.append((f"outputs.{key}", value))
+    latest = latest_video_in_task_dirs(task, outputs)
+    if latest:
+        candidates.append(("latest_task_dir", latest))
+    seen = set()
+    out = []
+    for source, path in candidates:
+        real = physical_path(path)
+        norm = os.path.normcase(os.path.abspath(real)) if real else ""
+        if not norm or norm in seen:
+            continue
+        seen.add(norm)
+        out.append((source, real))
+    return out
+
+
+def preferred_video_output_path(outputs, task=None):
+    task = task or {}
+    candidates = video_path_candidates_for_task(task, outputs)
+    logging.info("音频文字 task_id=%s 候选视频路径=%s", task.get("id") or "", json.dumps(candidates, ensure_ascii=False))
+    for source, path in candidates:
+        if _readable_video_path(path):
+            logging.info("音频文字 task_id=%s 选中视频路径 source=%s path=%s", task.get("id") or "", source, path)
+            return path
+    logging.warning("音频文字 task_id=%s 没有找到可读视频文件，候选=%s", task.get("id") or "", json.dumps(candidates, ensure_ascii=False))
+    return ""
+
+
+def _ffmpeg_error_is_no_audio(text):
+    value = str(text or "").lower()
+    return any(x in value for x in ["does not contain any stream", "audio:0kb", "stream specifier", "matches no streams", "no audio", "音频"])
+
+
+def _old_preferred_video_output_path(outputs):
+    prefer = [
+        "成品视频路径（无水印）",
+        "成品视频路径（chibakanna）",
+        "成品视频路径（招财猫）",
+        "成品视频路径（原视频）",
+    ]
+    for key in prefer:
+        path = outputs.get(key)
+        if path and path_exists(path) and is_video_file(physical_path(path)):
+            return physical_path(path)
+    for key, path in (outputs or {}).items():
+        if "成品视频" in str(key) and path and path_exists(path) and is_video_file(physical_path(path)):
+            return physical_path(path)
+    for path in (outputs or {}).values():
+        if path and path_exists(path) and is_video_file(physical_path(path)):
+            return physical_path(path)
+    return ""
+
+
+def extract_audio_with_ffmpeg(video_path, audio_path):
+    os.makedirs(os.path.dirname(audio_path), exist_ok=True)
+    cmd = [
+        "ffmpeg", "-y", "-i", video_path,
+        "-vn", "-ac", "1", "-ar", "16000", "-f", "wav", audio_path,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=180,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    err = ((proc.stdout or "")[-1200:] + "\n" + (proc.stderr or "")[-1200:]).strip()
+    logging.info("音频文字 ffmpeg_result returncode=%s audio_path=%s detail=%s", proc.returncode, audio_path, err[:500])
+    if proc.returncode != 0:
+        return False, err or "ffmpeg 音频抽取失败"
+    if not os.path.exists(audio_path) or os.path.getsize(audio_path) <= 256:
+        return False, err or "视频没有可识别音频"
+    return True, ""
+
+
+def transcribe_audio_local(audio_path):
+    try:
+        from faster_whisper import WhisperModel
+        model_name = os.getenv("FASTER_WHISPER_MODEL", "small").strip() or "small"
+        device = os.getenv("FASTER_WHISPER_DEVICE", "auto").strip() or "auto"
+        compute_type = os.getenv("FASTER_WHISPER_COMPUTE_TYPE", "auto").strip() or "auto"
+        model = WhisperModel(model_name, device=device, compute_type=compute_type)
+        language = os.getenv("AUDIO_TEXT_ASR_LANGUAGE", "auto").strip().lower()
+        kwargs = {"vad_filter": True}
+        if language in {"ja", "en", "ko"}:
+            kwargs["language"] = language
+        segments, info = model.transcribe(audio_path, **kwargs)
+        text = "\n".join(str(seg.text or "").strip() for seg in segments if str(seg.text or "").strip()).strip()
+        return {"text": text, "language": getattr(info, "language", "") or "", "source": f"faster-whisper:{model_name}"}
+    except Exception as first_exc:
+        logging.info("faster-whisper 不可用或识别失败：%s", first_exc)
+    try:
+        import whisper
+        model_name = os.getenv("WHISPER_MODEL", "small").strip() or "small"
+        model = whisper.load_model(model_name)
+        language = os.getenv("AUDIO_TEXT_ASR_LANGUAGE", "auto").strip().lower()
+        kwargs = {}
+        if language in {"ja", "en", "ko"}:
+            kwargs["language"] = language
+        result = model.transcribe(audio_path, **kwargs)
+        return {"text": str(result.get("text") or "").strip(), "language": str(result.get("language") or "").strip(), "source": f"whisper:{model_name}"}
+    except Exception as exc:
+        raise RuntimeError(f"本地 Whisper 不可用或识别失败：{exc}")
+
+
+def _parse_json_object(text):
+    value = str(text or "").strip()
+    if value.startswith("```"):
+        value = re.sub(r"^```(?:json)?", "", value, flags=re.I).strip()
+        value = re.sub(r"```$", "", value).strip()
+    start = value.find("{")
+    end = value.rfind("}")
+    if start >= 0 and end > start:
+        value = value[start:end + 1]
+    return json.loads(value)
+
+
+def ai_analyze_audio_text(original, lang=""):
+    text = str(original or "").strip()
+    if not text:
+        return {"status": "no_speech", "zh": "", "content_type": "无有效人声"}
+    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        return {}
+    prompt = (
+        "请判断这段视频音频识别文本的内容类型，并把商品介绍、旁白说明、使用方法翻译为简体中文。"
+        "如果是纯音乐、音乐歌词、无有效人声，不要输出正文。"
+        "只返回 JSON：{\"content_type\":\"商品介绍/旁白说明/使用方法/音乐歌词/纯音乐/无有效人声\","
+        "\"status\":\"translated/music_only/no_speech\",\"zh\":\"简体中文译文或空\"}。\n\n"
+        f"语言：{lang or 'unknown'}\n文本：{text[:6000]}"
+    )
+    payload = {
+        "model": "deepseek-chat",
+        "messages": [
+            {"role": "system", "content": "你是电商视频音频文案整理助手，只输出 JSON。"},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.1,
+    }
+    headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+    res = requests.post("https://api.deepseek.com/v1/chat/completions", headers=headers, json=payload, timeout=45)
+    res.raise_for_status()
+    content = res.json()["choices"][0]["message"]["content"]
+    return _parse_json_object(content)
+
+
+def classify_audio_text(original, lang=""):
+    text = str(original or "").strip()
+    if not text:
+        return {"status": "no_speech", "content_type": "无有效人声"}
+    lowered = text.lower()
+    music_marks = ["歌词", "lyrics", "歌って", "歌う", "ラララ", "lalala", "啦啦啦", "純音楽", "纯音乐"]
+    if any(mark in lowered for mark in music_marks) or re.fullmatch(r"[\s♪♫ー〜~ララら啦laLA]+", text):
+        return {"status": "music_only", "content_type": "音乐歌词"}
+    return {"status": "translated", "content_type": "商品介绍"}
+
+
+def translate_audio_text(original, lang=""):
+    text = str(original or "").strip()
+    if not text:
+        return ""
+    try:
+        ai = ai_analyze_audio_text(text, lang)
+        status = str(ai.get("status") or "").strip()
+        if status in {"music_only", "no_speech"}:
+            return ""
+        zh = str(ai.get("zh") or "").strip()
+        if zh:
+            return zh
+    except Exception as exc:
+        logging.warning("音频文字 AI 翻译失败：%s", exc)
+    if lang and lang.lower().startswith("zh"):
+        return text
+    return text
+
+
+def analyze_audio_text(original, lang=""):
+    text = str(original or "").strip()
+    if not text:
+        return {"status": "no_speech", "content_type": "无有效人声", "zh": ""}
+    try:
+        ai = ai_analyze_audio_text(text, lang)
+    except Exception as exc:
+        logging.warning("音频文字 AI 分类失败：%s", exc)
+        ai = {}
+    content_type = str(ai.get("content_type") or "").strip()
+    status = str(ai.get("status") or "").strip()
+    if content_type in {"纯音乐", "音乐歌词", "无有效人声"}:
+        status = "no_speech" if content_type == "无有效人声" else "music_only"
+    if status not in {"translated", "music_only", "no_speech"}:
+        status = classify_audio_text(text, lang).get("status") or "translated"
+    if status in {"music_only", "no_speech"}:
+        return {"status": status, "content_type": content_type or ("无有效人声" if status == "no_speech" else "音乐歌词"), "zh": ""}
+    zh = str(ai.get("zh") or "").strip() or translate_audio_text(text, lang)
+    return {"status": "translated", "content_type": content_type or "商品介绍", "zh": zh}
+
+
+def mark_audio_text_no_body(task_id, status, error="", lang="", source=""):
+    update_task(
+        task_id,
+        audio_text_original="",
+        audio_text_zh="",
+        audio_text_lang=lang or "",
+        audio_text_status=status,
+        audio_text_error=str(error or "")[:1000],
+        audio_text_updated_at=now_str(),
+        audio_text_source=source or "",
+        audio_text_is_music_only=1 if status in {"music_only", "no_speech", "no_audio"} else 0,
+    )
+
+
+def process_task_audio_text(task, outputs):
+    if str(task.get("media_kind") or "") != "视频":
+        return {"ok": True, "skipped": True}
+    task_id = int(task["id"])
+    video_path = preferred_video_output_path(outputs or {}, task=task)
+    if not video_path:
+        mark_audio_text_no_body(task_id, "error", "没有找到可抽取音频的视频文件")
+        return {"ok": False, "status": "error"}
+    update_task(task_id, audio_text_status="processing", audio_text_error="", audio_text_updated_at=now_str(), audio_text_source=video_path)
+    try:
+        with tempfile.TemporaryDirectory(prefix="media_audio_text_") as tmp:
+            audio_path = os.path.join(tmp, f"task_{task_id}.wav")
+            ok, err = extract_audio_with_ffmpeg(video_path, audio_path)
+            if not ok:
+                status = "no_audio" if _ffmpeg_error_is_no_audio(err) else "error"
+                mark_audio_text_no_body(task_id, status, err, source=video_path)
+                return {"ok": False, "status": status, "error": err}
+            result = transcribe_audio_local(audio_path)
+        original = str(result.get("text") or "").strip()
+        lang = str(result.get("language") or "").strip()
+        logging.info("音频文字 task_id=%s ASR语言=%s source=%s text_len=%s", task_id, lang or "unknown", result.get("source") or "", len(original))
+        source = str(result.get("source") or "whisper").strip()
+        analysis = analyze_audio_text(original, lang)
+        status = str(analysis.get("status") or "translated")
+        if status in {"music_only", "no_speech"}:
+            mark_audio_text_no_body(task_id, status, str(analysis.get("content_type") or ""), lang=lang, source=source)
+            return {"ok": True, "status": status}
+        update_task(
+            task_id,
+            audio_text_original=original,
+            audio_text_zh=str(analysis.get("zh") or "").strip(),
+            audio_text_lang=lang,
+            audio_text_status="translated",
+            audio_text_error="",
+            audio_text_updated_at=now_str(),
+            audio_text_source=source,
+            audio_text_is_music_only=0,
+        )
+        return {"ok": True, "status": "translated"}
+    except Exception as exc:
+        logging.warning("任务 %s 音频文字处理失败：%s", task_id, exc)
+        update_task(
+            task_id,
+            audio_text_status="error",
+            audio_text_error=str(exc)[:1000],
+            audio_text_updated_at=now_str(),
+            audio_text_source=video_path,
+            audio_text_is_music_only=0,
+        )
+        return {"ok": False, "status": "error", "error": str(exc)}
+
+
+def retranslate_audio_text(task_id):
+    task = get_task_by_id(task_id)
+    if not task:
+        return {"ok": False, "error": "任务不存在"}
+    original = str(task.get("audio_text_original") or "").strip()
+    if not original:
+        return {"ok": False, "error": "没有可翻译的原文"}
+    zh = translate_audio_text(original, str(task.get("audio_text_lang") or ""))
+    update_task(
+        task_id,
+        audio_text_zh=zh,
+        audio_text_status="translated",
+        audio_text_error="",
+        audio_text_updated_at=now_str(),
+        audio_text_is_music_only=0,
+    )
+    return {"ok": True, "zh": zh}
 
 def refresh_task_outputs_from_history(task):
     """保存前兜底刷新输出路径。
@@ -1975,6 +2904,8 @@ def infer_media_kind_from_history(row):
     return str(row.get("图片/视频分量") or "").strip() or "视频"
 
 def import_history_excel():
+    log_excel_disabled()
+    return 0, 0
     init_db()
     rows = read_history_all()
     added = 0
@@ -2027,171 +2958,268 @@ def import_history_excel():
 # =========================
 # Worker
 # =========================
-def run_processor_for_task(task):
-    before_count = len(read_history_all()) if os.path.exists(HISTORY_EXCEL) else 0
-    clear_task_excel_and_write_one(task)
-    if not os.path.exists(PROCESSOR_SCRIPT):
-        raise FileNotFoundError(f"找不到处理程序：{PROCESSOR_SCRIPT}")
-    env = os.environ.copy()
-    env["MEDIA_WEB_MODE"] = "1"
+def _processor_headers():
+    headers = list(processor.get_required_headers())
+    for header in TASK_HEADERS:
+        if header not in headers:
+            headers.append(header)
+    return headers
 
-    try:
-        proc = subprocess.run(
-            [sys.executable, PROCESSOR_SCRIPT],
-            cwd=os.path.dirname(PROCESSOR_SCRIPT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            env=env,
-            timeout=PROCESS_TIMEOUT_SECONDS,
+
+def _maybe_expand_db_only_instagram_task(task):
+    """DB-only safety net for old/queued online-image Instagram /p/ tasks."""
+    if str(task.get("category") or "") != "线上图片":
+        return task
+    source = str(task.get("source") or "").strip()
+    if not is_instagram_post_url(source):
+        return task
+    normalized_url = normalize_instagram_url(source)
+    shortcode = _instagram_shortcode(normalized_url)
+    expanded = expand_instagram_image_items([{
+        "url": source,
+        "title": task.get("product_name_input") or "",
+        "source_url": normalized_url,
+    }], "线上图片")
+    media_items = [item for item in expanded if str(item.get("url") or "").strip() and item.get("url") != source]
+    image_count = sum(1 for item in media_items if (item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))) == "图片")
+    video_count = sum(1 for item in media_items if (item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))) == "视频")
+    logging.info(
+        "IG DB-only expand task_id=%s entry=online_image normalized_url=%s shortcode=%s carousel_count=%s image_count=%s video_count=%s",
+        task.get("id"), normalized_url, shortcode, len(media_items), image_count, video_count,
+    )
+    if not media_items:
+        return task
+    first = dict(media_items[0])
+    queued = 0
+    for item in media_items[1:]:
+        media_kind = item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))
+        task_category = "线上视频" if media_kind == "视频" else "线上图片"
+        create_task(
+            task_category,
+            media_kind,
+            "url",
+            item["url"],
+            product_name=item.get("title") or task.get("product_name_input") or "",
+            crf=task.get("crf") or "",
+            preset=task.get("preset") or "",
+            note=f"DB-only IG carousel 展开自任务 {task.get('id')}",
+            batch_id=task.get("batch_id") or uuid.uuid4().hex[:10],
+            source_url=normalized_url,
+            tags=tags_from_db(task.get("tags") or ""),
         )
-    except subprocess.TimeoutExpired as e:
-        out = (e.stdout or "") if isinstance(e.stdout, str) else ""
-        err = (e.stderr or "") if isinstance(e.stderr, str) else ""
-        log_tail = (out[-2000:] + "\n" + err[-2000:]).strip()
-        raise RuntimeError(f"处理超过10分钟，已自动跳过。{log_tail}")
-
-    log_tail = ((proc.stdout or "")[-4000:] + "\n" + (proc.stderr or "")[-4000:]).strip()
-    if proc.returncode != 0:
-        raise RuntimeError(log_tail or "处理程序返回失败")
-    hist = find_latest_history_for_db_task(task["id"], before_count=before_count)
-    if not hist:
-        raise RuntimeError("处理完成，但没有在历史Excel中找到结果。")
-    outputs = collect_outputs_from_history(hist)
-    product = hist.get("识别商品名") or hist.get("商品名") or task.get("product_name_input") or ""
-    thumb_path = make_task_thumbnail(task["id"], outputs)
+        queued += 1
+        logging.info("IG DB-only expand item task_id=%s index=%s type=%s local_path= error=", task.get("id"), item.get("title"), media_kind)
+    first_kind = first.get("media_kind") or guess_kind_from_url_or_file(first.get("url"))
+    first_category = "线上视频" if first_kind == "视频" else "线上图片"
     update_task(
         task["id"],
-        status="已完成",
-        error="",
+        category=first_category,
+        media_kind=first_kind,
+        source=first["url"],
+        source_url=normalized_url,
+        product_name_input=first.get("title") or task.get("product_name_input") or "",
+    )
+    task = dict(task)
+    task.update({
+        "category": first_category,
+        "media_kind": first_kind,
+        "source": first["url"],
+        "source_url": normalized_url,
+        "product_name_input": first.get("title") or task.get("product_name_input") or "",
+    })
+    logging.info(
+        "IG DB-only expand complete task_id=%s entry=online_image normalized_url=%s shortcode=%s downloaded_count=%s failed_count=0 queued_extra=%s",
+        task.get("id"), normalized_url, shortcode, len(media_items), queued,
+    )
+    return task
+
+
+def _task_to_processor_row(task):
+    headers = _processor_headers()
+    ws = MemoryWorksheet(headers)
+    header_map = processor.get_header_map(ws)
+    source = task["source"]
+    source_type = task["source_type"]
+    media_kind = task["media_kind"]
+    data = {
+        "日期": today_cn(),
+        "seq": task.get("id") or "",
+        "任务分类": task["category"],
+        "图片/视频分量": media_kind,
+        "原视频链接": source if (source_type == "url" and media_kind == "视频") else "",
+        "图片链接": source if (source_type == "url" and media_kind == "图片") else "",
+        "本地图片路径": source if source_type == "file" else "",
+        "商品名": task.get("product_name_input") or "",
+        "是否去除已有水印": "",
+        "是否重新处理": "是",
+        "crf": task.get("crf") or "",
+        "preset": task.get("preset") or "",
+        "备注": f"DB任务ID:{task['id']} {task.get('note') or ''}".strip(),
+        "处理状态": "未处理",
+        "Excel录入时间": task.get("created_at") or now_str(),
+    }
+    for key, value in data.items():
+        if key in header_map:
+            processor.set_cell(ws, 2, header_map, key, value)
+    return ws, header_map
+
+
+def _row_to_history_dict(ws, header_map):
+    return {header: processor.get_cell(ws, 2, header_map, header) for header in _processor_headers() if header in header_map}
+
+
+def _run_processor_for_task_db_only(task):
+    processor.setup_dirs()
+    task = _maybe_expand_db_only_instagram_task(dict(task))
+    ws, header_map = _task_to_processor_row(task)
+    seq_counter = int(task.get("id") or 1)
+    processor.process_row(ws, 2, header_map, seq_counter)
+    row = _row_to_history_dict(ws, header_map)
+    outputs = collect_outputs_from_history(row)
+    for index, (key, local_path) in enumerate(outputs.items(), 1):
+        logging.info(
+            "DB-only output task_id=%s source=%s index=%s type=%s url=%s local_path=%s error=",
+            task.get("id"),
+            "online_image" if task.get("category") == "线上图片" else "online_video" if task.get("category") == "线上视频" else task.get("category"),
+            index,
+            "视频" if "视频" in key else "图片" if "图片" in key else "文件",
+            task.get("source_url") or task.get("source") or "",
+            local_path,
+        )
+    product = row.get("识别商品名") or row.get("商品名") or task.get("product_name_input") or ""
+    status = str(row.get("处理状态") or "").strip() or "失败"
+    error_text = str(row.get("失败原因") or "").strip()
+    thumb_path = make_task_thumbnail(task["id"], outputs)
+    update_payload = dict(
         finished_at=now_str(),
         product_name_detected=product,
-        history_seq=str(hist.get("seq") or ""),
-        history_task_id=str(hist.get("task_id") or ""),
+        history_seq=str(row.get("seq") or task.get("id") or ""),
+        history_task_id=str(row.get("task_id") or ""),
         output_json=json.dumps(outputs, ensure_ascii=False),
         thumbnail_path=thumb_path,
     )
+    if status == "已完成":
+        update_task(task["id"], status="已完成", error="", **update_payload)
+        if str(task.get("media_kind") or "") == "视频":
+            process_task_audio_text(task, outputs)
+        done_task = dict(task)
+        done_task["product_name_detected"] = product
+        create_notification(done_task, "成功", quantity=1)
+        return True
+    update_task(task["id"], status="失败", error=error_text or "处理失败", **update_payload)
+    fail_task = dict(task)
+    fail_task["product_name_detected"] = product
+    create_notification(fail_task, "失败", quantity=1, error=error_text or "处理失败")
+    return False
+
+
+def run_processor_for_task(task):
+    logging.info(EXCEL_DISABLED_MESSAGE)
+    _run_processor_for_task_db_only(task)
 
 
 def run_processor_for_tasks_batch(tasks):
-    """批量图片任务：一次写 Excel、一次启动处理程序，再按 DB任务ID 回填每条任务。"""
+    """批量任务：DB-only 模式逐条处理，单项失败不阻断后续任务。"""
     if not tasks:
         return 0
-    before_count = len(read_history_all()) if os.path.exists(HISTORY_EXCEL) else 0
-    clear_task_excel_and_write_many(tasks)
-    if not os.path.exists(PROCESSOR_SCRIPT):
-        raise FileNotFoundError(f"找不到处理程序：{PROCESSOR_SCRIPT}")
-
-    env = os.environ.copy()
-    env["MEDIA_WEB_MODE"] = "1"
-    try:
-        proc = subprocess.run(
-            [sys.executable, PROCESSOR_SCRIPT],
-            cwd=os.path.dirname(PROCESSOR_SCRIPT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            env=env,
-            timeout=PROCESS_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as e:
-        out = (e.stdout or "") if isinstance(e.stdout, str) else ""
-        err = (e.stderr or "") if isinstance(e.stderr, str) else ""
-        log_tail = (out[-2000:] + "\n" + err[-2000:]).strip()
-        raise RuntimeError(f"批量图片处理超过10分钟，已自动跳过这一批。{log_tail}")
-
-    log_tail = ((proc.stdout or "")[-4000:] + "\n" + (proc.stderr or "")[-4000:]).strip()
-    if proc.returncode != 0:
-        raise RuntimeError(log_tail or "处理程序返回失败")
-
-    rows = read_history_all()
-    new_rows = rows[before_count:] if before_count and len(rows) >= before_count else rows
+    logging.info(EXCEL_DISABLED_MESSAGE)
     done = 0
     for task in tasks:
-        marker = f"DB任务ID:{task['id']}"
-        hist = None
-        for row in reversed(new_rows):
-            if marker in str(row.get("备注") or ""):
-                hist = row
-                break
-        if not hist:
-            update_task(task["id"], status="失败", error="批量处理完成，但历史Excel没有找到本任务结果", finished_at=now_str())
-            continue
-        outputs = collect_outputs_from_history(hist)
-        product = hist.get("识别商品名") or hist.get("商品名") or task.get("product_name_input") or ""
-        thumb_path = make_task_thumbnail(task["id"], outputs)
-        status = str(hist.get("处理状态") or "已完成")
-        if status == "失败":
-            update_task(
-                task["id"], status="失败", error=str(hist.get("失败原因") or "处理失败")[-3000:],
-                finished_at=now_str(), product_name_detected=product,
-                history_seq=str(hist.get("seq") or ""), history_task_id=str(hist.get("task_id") or ""),
-                output_json=json.dumps(outputs, ensure_ascii=False), thumbnail_path=thumb_path,
-            )
-        else:
-            update_task(
-                task["id"], status="已完成", error="", finished_at=now_str(),
-                product_name_detected=product, history_seq=str(hist.get("seq") or ""),
-                history_task_id=str(hist.get("task_id") or ""),
-                output_json=json.dumps(outputs, ensure_ascii=False), thumbnail_path=thumb_path,
-            )
-            done += 1
+        try:
+            if _run_processor_for_task_db_only(task):
+                done += 1
+        except Exception as exc:
+            logging.exception("DB-only 批量任务失败 task_id=%s", task.get("id"))
+            error_text = friendly_processor_error(str(exc))
+            update_task(task["id"], status="失败", error=error_text, finished_at=now_str())
+            create_notification(task, "失败", quantity=1, error=error_text)
     return done
 
 
-def worker_loop():
-    global _worker_running, _last_run
-    with _lock:
-        if _worker_running:
-            return False, "后台正在处理。"
-        _worker_running = True
-        _last_run = {"status": "运行中", "time": now_str(), "message": "队列处理中"}
+def _sync_worker_running():
+    global _worker_running
+    _worker_running = (_image_worker_running > 0 or _video_worker_running > 0)
+
+def _start_image_worker():
+    global _image_worker_running, _last_run
+    with _image_lock:
+        if _image_worker_running >= IMAGE_WORKER_CONCURRENCY:
+            return False
+        _image_worker_running += 1
+        _sync_worker_running()
 
     def run():
-        global _worker_running, _last_run
+        global _image_worker_running, _last_run
         processed = 0
         try:
             while True:
-                task = get_next_waiting_task()
-                if not task:
-                    _last_run = {"status": "完成", "time": now_str(), "message": f"队列处理完成。本轮处理 {processed} 个任务。"}
+                image_tasks = get_waiting_image_tasks(limit=IMAGE_BATCH_LIMIT)
+                if not image_tasks:
                     break
-
-                # 图片合并处理：一次写多行 Excel，一次启动核心程序。
-                if task.get("media_kind") == "图片":
-                    image_tasks = get_waiting_image_tasks(limit=IMAGE_BATCH_LIMIT)
-                    if not image_tasks:
-                        image_tasks = [task]
-                    ids = [t["id"] for t in image_tasks]
+                ids = [t["id"] for t in image_tasks]
+                for t in image_tasks:
+                    update_task(t["id"], status="处理中", started_at=now_str(), error="")
+                _last_run = {"status": "运行中", "time": now_str(), "message": f"图片队列处理中 {len(image_tasks)} 个：{ids}"}
+                try:
+                    processed += run_processor_for_tasks_batch(image_tasks)
+                except Exception as e:
+                    error_text = friendly_processor_error(e)
                     for t in image_tasks:
-                        update_task(t["id"], status="处理中", started_at=now_str(), error="")
-                    _last_run = {"status": "运行中", "time": now_str(), "message": f"正在批量处理图片 {len(image_tasks)} 个：{ids}"}
-                    try:
-                        done = run_processor_for_tasks_batch(image_tasks)
-                        processed += done
-                    except Exception as e:
-                        for t in image_tasks:
-                            update_task(t["id"], status="失败", error=str(e)[-3000:], finished_at=now_str())
-                        _last_run = {"status": "失败", "time": now_str(), "message": f"批量图片任务失败：{str(e)[-2000:]}"}
-                    continue
+                        update_task(t["id"], status="失败", error=error_text, finished_at=now_str())
+                        create_notification(t, "失败", quantity=1, error=error_text)
+                    _last_run = {"status": "失败", "time": now_str(), "message": f"图片队列失败：{error_text}"}
+        finally:
+            with _image_lock:
+                _image_worker_running = max(0, _image_worker_running - 1)
+                _sync_worker_running()
+            if not _worker_running:
+                _last_run = {"status": "完成", "time": now_str(), "message": f"队列处理完成。图片本轮 {processed} 个。"}
 
-                # 视频单个处理，避免 FFmpeg 多开卡死。
+    threading.Thread(target=run, daemon=True, name="image_queue_worker").start()
+    return True
+
+def _start_video_worker():
+    global _video_worker_running, _last_run
+    with _video_lock:
+        if _video_worker_running >= VIDEO_WORKER_CONCURRENCY:
+            return False
+        _video_worker_running += 1
+        _sync_worker_running()
+
+    def run():
+        global _video_worker_running, _last_run
+        processed = 0
+        try:
+            while True:
+                task = get_next_waiting_task(media_kind="视频")
+                if not task:
+                    break
                 update_task(task["id"], status="处理中", started_at=now_str(), error="")
-                _last_run = {"status": "运行中", "time": now_str(), "message": f"正在处理 #{task['id']}：{task['category']} {task['source']}"}
+                _last_run = {"status": "运行中", "time": now_str(), "message": f"视频队列处理中 #{task['id']}：{task['category']} {task['source']}"}
                 try:
                     run_processor_for_task(task)
                     processed += 1
                 except Exception as e:
-                    update_task(task["id"], status="失败", error=str(e)[-3000:], finished_at=now_str())
-                    _last_run = {"status": "失败", "time": now_str(), "message": f"任务 #{task['id']} 失败：{str(e)[-2000:]}"}
-                    continue
+                    error_text = friendly_processor_error(e)
+                    update_task(task["id"], status="失败", error=error_text, finished_at=now_str())
+                    create_notification(task, "失败", quantity=1, error=error_text)
+                    _last_run = {"status": "失败", "time": now_str(), "message": f"视频任务 #{task['id']} 失败：{error_text}"}
         finally:
-            _worker_running = False
+            with _video_lock:
+                _video_worker_running = max(0, _video_worker_running - 1)
+                _sync_worker_running()
+            if not _worker_running:
+                _last_run = {"status": "完成", "time": now_str(), "message": f"队列处理完成。视频本轮 {processed} 个。"}
 
-    threading.Thread(target=run, daemon=True).start()
-    return True, "队列已启动。"
+    threading.Thread(target=run, daemon=True, name="video_queue_worker").start()
+    return True
+
+def worker_loop():
+    image_started = _start_image_worker()
+    video_started = _start_video_worker()
+    if image_started or video_started:
+        return True, "图片/视频队列已启动。"
+    return False, "后台队列正在处理。"
 
 # =========================
 # 文件/打包
@@ -2245,6 +3273,46 @@ def save_receipt_upload(upload: UploadFile):
     with open(target, "wb") as f:
         shutil.copyfileobj(upload.file, f)
     return target
+
+
+def save_poster_upload(upload: UploadFile):
+    original = safe_filename(upload.filename or f"poster_{uuid.uuid4().hex}")
+    ext = os.path.splitext(original)[1].lower()
+    if ext not in IMAGE_EXTS:
+        raise HTTPException(status_code=400, detail="图片文字翻译海报只支持图片")
+    source_dir = os.path.join(POSTER_DIR, "source")
+    os.makedirs(source_dir, exist_ok=True)
+    name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{original}"
+    target = os.path.join(source_dir, name)
+    with open(target, "wb") as f:
+        shutil.copyfileobj(upload.file, f)
+    return target
+
+
+def create_completed_poster_task(source_path, poster_path, product_name="", translated_text=""):
+    init_db()
+    batch_id = uuid.uuid4().hex[:10]
+    now = now_str()
+    product = str(product_name or "").strip() or "图片文字翻译海报"
+    outputs = {
+        "原图片路径": source_path,
+        "成品图片路径（中文海报）": poster_path,
+    }
+    thumb = ""
+    with db_connect() as conn:
+        cur = conn.execute("""
+        INSERT INTO tasks
+        (batch_id, category, media_kind, source_type, source, source_url, product_name_input, product_name_detected,
+         status, error, created_at, started_at, finished_at, crf, preset, note, history_seq, history_task_id, import_key,
+         output_json, thumbnail_path, tags, copy_text, copy_text_updated_at)
+        VALUES (?, '图片文字翻译海报', '图片', 'file', ?, '', ?, ?, '已完成', '', ?, ?, ?, '', '', 'OCR翻译海报', '', '', NULL, ?, '', '', ?, ?)
+        """, (batch_id, source_path, product, product, now, now, now, json.dumps(outputs, ensure_ascii=False), translated_text, now))
+        task_id = cur.lastrowid
+        conn.commit()
+    thumb = make_task_thumbnail(task_id, outputs)
+    if thumb:
+        update_task(task_id, thumbnail_path=thumb)
+    return task_id
 
 def find_tesseract_executable():
     candidates = [
@@ -2344,6 +3412,170 @@ def run_tesseract_image(image_path):
         logging.info("小票OCR策略得分：%s，选择 psm=%s", [(p, s) for s, p, _ in results], results[0][1])
         return results[0][2]
     return ""
+
+
+def run_tesseract_image_blocks(image_path):
+    exe = find_tesseract_executable()
+    if not exe:
+        return []
+    cmd = [exe, image_path, "stdout", "-l", "jpn+eng", "--oem", "3", "--psm", "11", "tsv"]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="ignore", timeout=180)
+    except Exception as exc:
+        logging.warning("海报 OCR 调用失败：%s", exc)
+        return []
+    if proc.returncode != 0:
+        logging.warning("海报 OCR 失败：%s", (proc.stderr or "")[-500:])
+        return []
+    lines = [line.split("\t") for line in (proc.stdout or "").splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return []
+    header = lines[0]
+    idx = {name: i for i, name in enumerate(header)}
+    blocks = []
+    current = None
+    current_key = None
+    for parts in lines[1:]:
+        try:
+            text = parts[idx.get("text", -1)].strip()
+            conf = float(parts[idx.get("conf", -1)] or -1)
+            level = int(parts[idx.get("level", -1)] or 0)
+            if not text or conf < 20 or level < 4:
+                continue
+            left = int(parts[idx["left"]]); top = int(parts[idx["top"]])
+            width = int(parts[idx["width"]]); height = int(parts[idx["height"]])
+            key = (parts[idx.get("block_num", 0)], parts[idx.get("par_num", 0)], parts[idx.get("line_num", 0)])
+        except Exception:
+            continue
+        if current_key != key:
+            if current:
+                blocks.append(current)
+            current_key = key
+            current = {"text": text, "box": [left, top, left + width, top + height], "conf": conf}
+        else:
+            current["text"] += " " + text
+            x1, y1, x2, y2 = current["box"]
+            current["box"] = [min(x1, left), min(y1, top), max(x2, left + width), max(y2, top + height)]
+            current["conf"] = max(current["conf"], conf)
+    if current:
+        blocks.append(current)
+    return blocks
+
+
+def translate_poster_text_blocks(blocks):
+    texts = [str(block.get("text") or "").strip() for block in blocks if str(block.get("text") or "").strip()]
+    if not texts:
+        return [], ""
+    joined = "\n".join(f"{i + 1}. {text}" for i, text in enumerate(texts))
+    key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+    translations = []
+    if key:
+        prompt = (
+            "请把图片里的日文/英文自然翻译成适合小红书海报的简体中文。"
+            "不要逐字硬翻，保持简短。按原编号逐行输出 JSON 数组字符串，每项只放译文。\n\n"
+            + joined[:6000]
+        )
+        payload = {
+            "model": "deepseek-chat",
+            "messages": [
+                {"role": "system", "content": "你是海报文字本地化助手，只输出 JSON 数组。"},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.2,
+        }
+        try:
+            res = requests.post("https://api.deepseek.com/v1/chat/completions", headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, json=payload, timeout=45)
+            res.raise_for_status()
+            content = res.json()["choices"][0]["message"]["content"]
+            parsed = json.loads(re.sub(r"^```(?:json)?|```$", "", str(content).strip(), flags=re.I).strip())
+            if isinstance(parsed, list):
+                translations = [str(x or "").strip() for x in parsed]
+        except Exception as exc:
+            logging.warning("海报 AI 翻译失败，使用原文兜底：%s", exc)
+    if len(translations) < len(texts):
+        translations = texts
+    for block, zh in zip(blocks, translations):
+        block["zh"] = to_simplified_cn(zh)
+    return blocks, "\n".join(block.get("zh") or "" for block in blocks if block.get("zh"))
+
+
+def load_poster_font(size):
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts", "NotoSansCJK-Regular.ttc"),
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\meiryob.ttc",
+        "arial.ttf",
+    ]
+    for path in candidates:
+        try:
+            if os.path.exists(path) or path.endswith(".ttf") or path.endswith(".ttc"):
+                return ImageFont.truetype(path, size=size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def wrap_text_to_width(draw, text, font, max_width):
+    chars = list(str(text or ""))
+    lines = []
+    line = ""
+    for ch in chars:
+        test = line + ch
+        try:
+            width = draw.textbbox((0, 0), test, font=font)[2]
+        except Exception:
+            width = len(test) * 12
+        if line and width > max_width:
+            lines.append(line)
+            line = ch
+        else:
+            line = test
+    if line:
+        lines.append(line)
+    return lines or [""]
+
+
+def generate_translated_poster(input_path, output_path, target_size=(1080, 1440)):
+    blocks = run_tesseract_image_blocks(input_path)
+    blocks, translated_text = translate_poster_text_blocks(blocks)
+    with Image.open(input_path) as src:
+        src = ImageOps.exif_transpose(src).convert("RGB")
+        original_w, original_h = src.size
+        src.thumbnail(target_size, Image.Resampling.LANCZOS)
+        canvas = Image.new("RGB", target_size, (246, 239, 226))
+        x = (target_size[0] - src.width) // 2
+        y = (target_size[1] - src.height) // 2
+        canvas.paste(src, (x, y))
+        overlay = Image.new("RGBA", target_size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        scale = min(target_size[0] / max(1, original_w), target_size[1] / max(1, original_h))
+        for block in blocks:
+            zh = str(block.get("zh") or "").strip()
+            if not zh:
+                continue
+            bx1, by1, bx2, by2 = block.get("box") or [0, 0, 0, 0]
+            rx1 = int(x + bx1 * scale) - 8
+            ry1 = int(y + by1 * scale) - 6
+            rx2 = int(x + bx2 * scale) + 8
+            ry2 = int(y + by2 * scale) + 10
+            rx1, ry1 = max(8, rx1), max(8, ry1)
+            rx2, ry2 = min(target_size[0] - 8, rx2), min(target_size[1] - 8, ry2)
+            font_size = max(24, min(46, int((ry2 - ry1) * 0.62)))
+            font = load_poster_font(font_size)
+            lines = wrap_text_to_width(draw, zh, font, max(120, rx2 - rx1 - 16))
+            line_h = font_size + 8
+            box_h = max(ry2 - ry1, line_h * len(lines) + 16)
+            ry2 = min(target_size[1] - 8, ry1 + box_h)
+            draw.rounded_rectangle([rx1, ry1, rx2, ry2], radius=14, fill=(255, 248, 232, 218), outline=(255, 255, 255, 180), width=2)
+            ty = ry1 + 8
+            for line in lines:
+                draw.text((rx1 + 10, ty), line, font=font, fill=(68, 48, 36, 255))
+                ty += line_h
+        canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        canvas.save(output_path, format="JPEG", quality=95, optimize=True)
+    return {"blocks": blocks, "translated_text": translated_text, "output_path": output_path}
 
 def extract_receipt_ocr(file_path, preprocessed_image_path=""):
     ext = os.path.splitext(file_path)[1].lower()
@@ -2541,6 +3773,45 @@ def get_output_paths_for_task(task):
         outputs = {}
     return {k: v for k, v in outputs.items() if v and path_exists(v)}
 
+def _read_copy_text_from_outputs(task):
+    outputs = get_output_paths_for_task(task)
+    for key, path in outputs.items():
+        if "文案" not in str(key):
+            continue
+        try:
+            with open(physical_path(path), "r", encoding="utf-8") as f:
+                text = f.read().strip()
+            if text:
+                return to_simplified_cn(text)
+        except Exception:
+            continue
+    return ""
+
+def get_or_create_task_copy_text(task_id, regenerate=False):
+    init_db()
+    with db_connect() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+    if not row:
+        return {"ok": False, "error": "任务不存在"}
+    task = dict(row)
+    if not regenerate and str(task.get("copy_text") or "").strip():
+        return {"ok": True, "text": to_simplified_cn(task.get("copy_text")), "cached": True}
+    product = task_display_product_name(task)
+    source_text = _read_copy_text_from_outputs(task) or str(task.get("source_url") or task.get("source") or "")
+    previous = task.get("copy_template_index")
+    text = ai_generate_copy_text(task, product, source_text=source_text)
+    if text:
+        index = int(time.time_ns() % 100000)
+    else:
+        text, index = build_local_copy_text(product, source_text=source_text, previous_index=previous, category=task.get("category") or "")
+    with db_connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET copy_text=?, copy_text_updated_at=?, copy_template_index=? WHERE id=?",
+            (text, now_str(), int(index), int(task_id)),
+        )
+        conn.commit()
+    return {"ok": True, "text": text, "cached": False}
+
 def make_zip_for_tasks(task_ids: List[int], mode="all"):
     os.makedirs(ZIP_DIR, exist_ok=True)
     with db_connect() as conn:
@@ -2596,6 +3867,8 @@ def html_layout(body, active="home", page_class=""):
 <!doctype html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{auto_refresh}
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="素材处理">
+<link rel="manifest" href="/manifest.json">
 <title>图片视频自动处理</title>
 <style>
 body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei","Meiryo",sans-serif;background:#f7f7f7;margin:0;color:#222}}
@@ -2655,6 +3928,20 @@ button:disabled{{background:#999!important;cursor:not-allowed;opacity:.72}}
 .history-filter-row{{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}}
 .history-chip{{display:inline-block;white-space:nowrap;padding:9px 15px;border-radius:999px;background:#f3f4f6;color:#111;text-decoration:none;font-size:14px;font-weight:900;border:1px solid transparent}}
 .history-chip.active{{background:#111;color:#fff;border-color:#111}}
+.tag-picker,.history-tag-row{{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:7px 0}}
+.tag-picker label,.history-tag-row a{{display:inline-flex;align-items:center;gap:3px;border:1px solid #e5e7eb;border-radius:999px;background:#fff;padding:4px 7px;margin:0;font-size:12px;font-weight:900;white-space:nowrap;text-decoration:none;color:#111}}
+.tag-picker.compact label{{font-size:11px;padding:3px 6px}}
+.tag-picker input{{width:auto;margin:0;padding:0}}
+.history-tag-row{{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}}
+.history-tag-row a.active{{background:#111;color:#fff;border-color:#111}}
+.task-tags{{font-size:12px;font-weight:900;color:#b45309;margin:0 0 3px;line-height:1.25}}
+.task-tags span{{display:inline-block;margin-right:5px}}
+.edit-name-btn{{background:#f3f4f6!important;color:#111!important;border:1px solid #e5e7eb!important;border-radius:999px!important;padding:0!important;font-size:17px!important;line-height:22px!important;width:26px!important;height:24px!important;margin:0!important;align-self:end!important;justify-self:end!important;flex:0 0 auto!important}}
+.top-actions{{display:flex;align-items:center;gap:10px}}
+.notify-button{{position:relative;background:#fff!important;color:#111!important;border:1px solid #e5e7eb!important;border-radius:999px!important;width:34px!important;height:34px!important;padding:0!important;margin:0!important;font-size:17px!important;font-weight:900;cursor:pointer;line-height:34px!important;text-align:center;box-shadow:0 1px 6px rgba(0,0,0,.05)}}
+.notify-count{{display:none;position:absolute;right:-5px;top:-6px;background:#dc2626;color:#fff;border-radius:999px;min-width:17px;height:17px;line-height:17px;text-align:center;font-size:11px}}
+.notify-count.show{{display:inline-block}}
+.rename-actions{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}}
 .history-summary{{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px}}
 .view-switch{{display:flex;gap:6px}}
 .view-switch a{{font-size:12px;padding:6px 9px;border-radius:999px;background:#f3f4f6;color:#111;text-decoration:none;font-weight:900}}
@@ -2708,6 +3995,9 @@ button:disabled{{background:#999!important;cursor:not-allowed;opacity:.72}}
 .preview-wrap{{width:100%;text-align:center}}
 .preview-media{{max-width:100%;max-height:78vh;border-radius:14px;background:#000}}
 .copy-box{{background:#fafafa;border:1px solid #eee;border-radius:12px;padding:14px;text-align:left;white-space:pre-wrap;max-height:none;font-size:15px;line-height:1.7}}
+.audio-text-grid{{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
+.audio-text-grid h3{{font-size:15px;margin:0 0 8px}}
+.audio-copy-box{{min-height:260px;max-height:60vh;overflow:auto}}
 
 @media(min-width:760px){{
   .easy-grid{{grid-template-columns:1fr 1fr;gap:16px;max-width:980px}}
@@ -2739,6 +4029,7 @@ button:disabled{{background:#999!important;cursor:not-allowed;opacity:.72}}
   .task-list.list-view .thumb{{width:90px;height:90px}}
   .small{{font-size:12px}}
   .preview-media{{max-height:72vh;border-radius:12px}}
+  .audio-text-grid{{grid-template-columns:1fr}}
 }}
 
 
@@ -2931,8 +4222,8 @@ html,body{{max-width:100%;overflow-x:hidden!important;}}
 .task-select{{position:absolute!important;top:6px!important;left:6px!important;z-index:5!important;background:rgba(255,255,255,.92)!important;border-radius:7px!important;padding:1px!important;box-shadow:0 1px 5px rgba(0,0,0,.14)!important;}}
 .task-check{{width:20px!important;height:20px!important;display:block!important;}}
 .task-main{{min-width:0!important;}}
-.task-title{{margin-bottom:4px!important;}}
-.task-title{{display:flex!important;align-items:flex-start!important;gap:6px!important;}}
+.task-title{{margin-bottom:4px!important;display:block!important;height:auto!important;min-height:0!important;max-height:calc(2 * 1.35em)!important;overflow:hidden!important;line-height:1.35!important;}}
+.task-title-text{{min-width:0!important;display:-webkit-box!important;-webkit-line-clamp:2!important;-webkit-box-orient:vertical!important;overflow:hidden!important;text-overflow:ellipsis!important;line-height:1.35!important;max-height:calc(2 * 1.35em)!important;word-break:break-word!important;overflow-wrap:anywhere!important;}}
 .task-title-name{{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}}
 .task-title-index{{flex:0 0 auto;white-space:nowrap;}}
 .task-meta{{display:flex!important;align-items:center!important;flex-wrap:wrap!important;gap:4px 6px!important;font-size:12px!important;line-height:1.35!important;color:#666!important;margin:2px 0 0!important;}}
@@ -2947,7 +4238,7 @@ html,body{{max-width:100%;overflow-x:hidden!important;}}
 .task-list.grid-view .task-card{{padding:8px!important;}}
 .task-list.grid-view .thumb-wrap{{margin-bottom:6px!important;}}
 .task-list.grid-view .thumb{{height:124px!important;}}
-.task-list.grid-view .task-title{{height:38px!important;min-height:38px!important;max-height:38px!important;font-size:13px!important;line-height:1.35!important;-webkit-line-clamp:2!important;}}
+.task-list.grid-view .task-title{{height:auto!important;min-height:0!important;max-height:calc(2 * 1.35em)!important;font-size:13px!important;line-height:1.35!important;}}
 .task-list.grid-view .task-meta{{height:42px!important;min-height:42px!important;max-height:42px!important;overflow:hidden!important;display:flex!important;align-content:flex-start!important;}}
 .task-list.grid-view .card-actions{{gap:4px!important;margin-top:5px!important;}}
 .task-list.grid-view .card-actions .btn,.task-list.grid-view .card-actions button{{padding:7px 4px!important;font-size:12px!important;}}
@@ -3184,6 +4475,89 @@ function saveOneTask(id){{
   updateSelectedCount();
   openSaveModal();
 }}
+function showToast(message){{
+  let t=document.getElementById('copy_toast');
+  if(!t){{
+    t=document.createElement('div');
+    t.id='copy_toast';
+    t.style.cssText='position:fixed;left:50%;bottom:92px;transform:translateX(-50%);background:#111;color:#fff;padding:10px 14px;border-radius:999px;z-index:3000;font-size:14px;font-weight:900;display:none;';
+    document.body.appendChild(t);
+  }}
+  t.textContent=message;
+  t.style.display='block';
+  setTimeout(()=>{{t.style.display='none';}},1600);
+}}
+async function writeClipboardText(text){{
+  let clipboardError=null;
+  if(navigator.clipboard && window.isSecureContext){{
+    try{{
+      await navigator.clipboard.writeText(text);
+      return;
+    }}catch(e){{ clipboardError=e; }}
+  }}
+  const ta=document.createElement('textarea');
+  ta.value=text;
+  ta.setAttribute('readonly','');
+  ta.style.cssText='position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;z-index:-1;';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try{{ ta.setSelectionRange(0, ta.value.length); }}catch(e){{}}
+  const ok=document.execCommand('copy');
+  document.body.removeChild(ta);
+  if(!ok) throw (clipboardError || new Error('copy-failed'));
+}}
+async function copyPreparedText(text){{
+  try{{
+    await writeClipboardText(text || '');
+    showToast('文案已复制');
+    return true;
+  }}catch(e){{
+    alert('复制失败，请长按手动复制。');
+    return false;
+  }}
+}}
+function copyTextFromButton(btn){{
+  const text = btn ? (btn.dataset.copyText || '') : '';
+  copyPreparedText(text);
+}}
+async function copyTaskText(id, regenerate){{
+  try{{
+    const res=await fetch('/api/task_copy_text/'+encodeURIComponent(id)+(regenerate?'?regenerate=1':''));
+    const data=await res.json();
+    if(!data.ok){{alert(data.error||'生成文案失败');return;}}
+    await copyPreparedText(data.text||'');
+  }}catch(e){{alert('复制失败，请长按手动复制。');}}
+}}
+async function editTaskName(id,currentName){{
+  const next=prompt('修改商品名', currentName || '');
+  if(next===null) return;
+  const name=String(next || '').trim();
+  if(!name){{alert('商品名不能为空');return;}}
+  try{{
+    const res=await fetch('/api/rename_task',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{ids:[id], product_name:name}})}});
+    const data=await res.json();
+    if(!data.ok){{alert(data.error || '修改失败');return;}}
+    alert(data.message || '已修改');
+    location.reload();
+  }}catch(e){{alert('修改失败：'+e);}}
+}}
+async function renameSelectedTasks(){{
+  const ids=checkedTaskIds();
+  if(!ids.length){{alert('请先勾选要修改商品名的任务');return;}}
+  const name=prompt('批量修改商品名');
+  if(name===null) return;
+  const product=String(name || '').trim();
+  if(!product){{alert('商品名不能为空');return;}}
+  try{{
+    const res=await fetch('/api/rename_task',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{ids:ids, product_name:product}})}});
+    const data=await res.json();
+    if(!data.ok){{alert(data.error || '批量修改失败');return;}}
+    clearSelectedHistory();
+    alert(data.message || '已修改');
+    location.reload();
+  }}catch(e){{alert('批量修改失败：'+e);}}
+}}
 async function rerunIds(ids){{
   if(!ids || !ids.length){{alert('请先勾选要重新执行的任务');return;}}
   if(!confirm('确认重新执行选中的 '+ids.length+' 个任务吗？')) return;
@@ -3233,9 +4607,54 @@ document.addEventListener('DOMContentLoaded', function(){{
   restoreSelectedBoxes();
   updateSelectedCount();
   setTimeout(function(){{restoreSelectedBoxes(); updateSelectedCount();}}, 300);
-  const uploadCategory = document.querySelector('#easy_upload_form select[name="category"]');
+  const uploadCategory = document.querySelector('#easy_upload_form input[name="category"]:checked') || document.querySelector('#easy_upload_form select[name="category"]');
   if(uploadCategory) syncUploadFileInput(uploadCategory, false);
+  if('serviceWorker' in navigator){{try{{navigator.serviceWorker.register('/sw.js');}}catch(e){{}}}}
+  pollNotifications();
+  setInterval(pollNotifications, 12000);
 }});
+
+async function pollNotifications(){{
+  try{{
+    const res=await fetch('/api/notifications');
+    const data=await res.json();
+    const badge=document.getElementById('notify_count');
+    if(badge){{
+      badge.textContent=String(data.unread || 0);
+      badge.classList.toggle('show', Number(data.unread || 0)>0);
+    }}
+    try{{
+      if(navigator.setAppBadge){{
+        if(Number(data.unread || 0)>0) await navigator.setAppBadge(Number(data.unread || 0));
+        else if(navigator.clearAppBadge) await navigator.clearAppBadge();
+        else await navigator.setAppBadge(0);
+      }}
+    }}catch(e){{}}
+    if(data.unread && Array.isArray(data.items) && data.items.length){{
+      const latest=data.items[0];
+      if(window.Notification && Notification.permission==='granted' && !localStorage.getItem('notify_seen_'+latest.id)){{
+        localStorage.setItem('notify_seen_'+latest.id,'1');
+        new Notification('素材处理通知', {{body: latest.message || ''}});
+      }}
+    }}
+  }}catch(e){{}}
+}}
+async function openNotifications(){{
+  try{{
+    if(window.Notification && Notification.permission==='default'){{try{{await Notification.requestPermission();}}catch(e){{}}}}
+    const res=await fetch('/api/notifications');
+    const data=await res.json();
+    const text=(data.items || []).slice(0,8).map(x => (x.message || '')).join('\\n\\n') || '暂无通知';
+    alert(text);
+    await fetch('/api/notifications/read', {{method:'POST'}});
+    try{{ if(navigator.clearAppBadge) await navigator.clearAppBadge(); else if(navigator.setAppBadge) await navigator.setAppBadge(0); }}catch(e){{}}
+    pollNotifications();
+  }}catch(e){{alert('读取通知失败：'+e);}}
+}}
+
+function confirmLogout(){{
+  return confirm('是否退出登录？');
+}}
 
 function validateEasyText(form, msg){{
   const ta = form.querySelector('textarea[name="links"]');
@@ -3247,7 +4666,7 @@ function validateEasyText(form, msg){{
   return lockEasySubmit(form);
 }}
 function validateEasyUpload(form){{
-  const cat = form.querySelector('select[name="category"]');
+  const cat = form.querySelector('input[name="category"]:checked') || form.querySelector('select[name="category"]');
   const files = form.querySelector('input[type="file"]');
   if(!cat || !cat.value){{ alert('请选择任务类型'); if(cat) cat.focus(); return false; }}
   if(!files || !files.files || files.files.length === 0){{ alert('请选择文件'); return false; }}
@@ -3288,7 +4707,7 @@ function lockEasySubmit(form){{
 }}
 
 </script>
-</head><body class="page-{h(page_class or active)}"><div class="container"><div class="topbar"><h1>图片视频自动处理</h1><a class="logout-link" href="/logout">退出登录</a></div>{nav(active)}{body}<div class="bottom-nav">
+</head><body class="page-{h(page_class or active)}"><div class="container"><div class="topbar"><h1>图片视频自动处理</h1><div class="top-actions"><button type="button" class="notify-button" onclick="openNotifications()" aria-label="通知">🔔<span id="notify_count" class="notify-count">0</span></button><a class="logout-link" href="/logout" onclick="return confirmLogout()">退出登录</a></div></div>{nav(active)}{body}<div class="bottom-nav">
   <a class="{active_home}" href="/">🏠<br>首页</a>
   <a class="{active_queue}" href="/queue">🔄<br>处理中</a>
   <a class="{active_history}" href="/history">🕘<br>历史</a>
@@ -3359,14 +4778,11 @@ def render_task_item(task, checkbox=True):
         thumb_html = '<div class="thumb thumb-empty">无图</div>'
 
     product = task_display_product_name(task)
-    product_match = re.match(r"^(.*?)(\d{2}_\d{2})$", str(product).strip())
-    if product_match:
-        product_html = (
-            f'<span class="task-title-name">{h(product_match.group(1).rstrip())}</span>'
-            f'<span class="task-title-index">{h(product_match.group(2))}</span>'
-        )
-    else:
-        product_html = f'<span class="task-title-name">{h(product)}</span>'
+    tags_html = render_task_tags(task)
+    edit_btn = ""
+    if str(task.get("status") or "") == "已完成":
+        edit_btn = f"<button type=\"button\" class=\"edit-name-btn\" onclick='editTaskName({task['id']},{json.dumps(product, ensure_ascii=False)})'>✏️</button>"
+    product_html = f'<span class="task-title-text">{h(product)}{edit_btn}</span>'
     media_kind = task.get("media_kind") or ""
     cb = f'<span class="task-select"><input class="task-check" type="checkbox" name="task_ids" value="{task["id"]}" data-media-kind="{h(media_kind)}" onchange="updateSelectedCount()" onclick="setTimeout(updateSelectedCount,0)"></span>' if checkbox else ""
 
@@ -3375,8 +4791,15 @@ def render_task_item(task, checkbox=True):
     original_url = task_original_url(task)
     source_btn = f'<a class="btn btn4" href="{h(original_url)}" target="_blank" rel="noopener">查看原链接</a>' if original_url else ''
     save_btn = f'<button type="button" onclick="saveOneTask({task["id"]})">保存</button>' if has_outputs else ''
+    copy_btn = ""
+    if status_val == "已完成":
+        copy_result = get_or_create_task_copy_text(task["id"], regenerate=False)
+        copy_text = copy_result.get("text") if copy_result.get("ok") else ""
+        copy_btn = f'<button type="button" class="btn2" data-copy-text="{h(copy_text)}" onclick="copyTextFromButton(this)">复制文案</button>'
+    regen_copy_btn = f'<button type="button" class="btn4" onclick="copyTaskText({task["id"]}, true)">重新生成文案</button>' if status_val == "已完成" else ''
+    audio_btn = f'<a class="btn btn3" href="/audio_text/{task["id"]}">音频文字</a>' if status_val == "已完成" and str(media_kind) == "视频" else ''
     rerun_btn = f'<button type="button" class="btn4" onclick="rerunOne({task["id"]})">重跑</button>' if need_rerun else ''
-    action_html = preview_btn + source_btn + save_btn + rerun_btn
+    action_html = preview_btn + source_btn + save_btn + copy_btn + regen_copy_btn + audio_btn + rerun_btn
     action_class = "card-actions"
     if action_html.count("</") <= 1:
         action_class += " only-one"
@@ -3411,6 +4834,7 @@ def render_task_item(task, checkbox=True):
     <div class="task-card">
       <div class="thumb-wrap">{cb}{thumb_html}</div>
       <div class="task-main">
+        {tags_html}
         <div class="task-title">{product_html}</div>
         <div class="task-meta"><span class="{status_class}">{status_label}</span><span class="task-cat">{h(task.get('category'))}</span><span class="task-date">{h(date_short)}</span></div>
         <div class="{action_class}">{action_html}</div>
@@ -3419,6 +4843,135 @@ def render_task_item(task, checkbox=True):
     </div>
     """
 
+
+def _unique_target_path(path):
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(path)
+    for i in range(1, 1000):
+        candidate = f"{root}_{i}{ext}"
+        if not os.path.exists(candidate):
+            return candidate
+    return f"{root}_{uuid.uuid4().hex[:6]}{ext}"
+
+def _product_for_rename(task, requested_name):
+    old_display = task_display_product_name(task)
+    suffix = re.search(r"(\d{2}_\d{2})$", old_display.strip())
+    new_name = str(requested_name or "").strip()
+    if suffix and not re.search(r"\d{2}_\d{2}$", new_name):
+        return f"{new_name}{suffix.group(1)}"
+    return new_name
+
+def _rename_one_file_path(path, old_names, new_name):
+    actual = physical_path(path)
+    if not actual or not os.path.isfile(actual):
+        return path, None
+    dirname = os.path.dirname(actual)
+    basename = os.path.basename(actual)
+    new_token = safe_filename(new_name, "商品")
+    old_tokens = [safe_filename(x, "") for x in old_names if str(x or "").strip()]
+    old_tokens = [x for x in old_tokens if x]
+    new_basename = ""
+    for token in old_tokens:
+        if token and token in basename:
+            new_basename = basename.replace(token, new_token, 1)
+            break
+    if not new_basename or new_basename == basename:
+        return path, None
+    target = _unique_target_path(os.path.join(dirname, new_basename))
+    shutil.move(actual, target)
+    return target, {"old": actual, "new": target}
+
+def _update_history_excel_for_rename(task, new_name, path_map):
+    log_excel_disabled()
+    return
+    if not os.path.exists(HISTORY_EXCEL):
+        return
+    seq = str(task.get("history_seq") or "").strip()
+    hist_task_id = str(task.get("history_task_id") or "").strip()
+    marker = f"DB任务ID:{task.get('id')}"
+    wb = load_workbook(HISTORY_EXCEL)
+    try:
+        ws = wb[HISTORY_SHEET_NAME] if HISTORY_SHEET_NAME in wb.sheetnames else wb.active
+        hm = get_header_map(ws)
+        target_row = None
+        for r in range(2, ws.max_row + 1):
+            row_seq = str(ws.cell(r, hm.get("seq", 0)).value or "") if hm.get("seq") else ""
+            row_tid = str(ws.cell(r, hm.get("task_id", 0)).value or "") if hm.get("task_id") else ""
+            row_note = str(ws.cell(r, hm.get("备注", 0)).value or "") if hm.get("备注") else ""
+            if (seq and row_seq == seq) or (hist_task_id and row_tid == hist_task_id) or marker in row_note:
+                target_row = r
+                break
+        if not target_row:
+            return
+        for col_name in ["商品名", "识别商品名"]:
+            if col_name in hm:
+                ws.cell(target_row, hm[col_name], value=new_name)
+        for col_name, col_index in hm.items():
+            value = str(ws.cell(target_row, col_index).value or "")
+            if value in path_map:
+                ws.cell(target_row, col_index, value=path_map[value])
+        wb.save(HISTORY_EXCEL)
+    finally:
+        wb.close()
+
+def rename_completed_task(task_id, requested_name):
+    init_db()
+    with db_connect() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
+    if not row:
+        return {"ok": False, "error": "任务不存在"}
+    task = dict(row)
+    if str(task.get("status") or "") != "已完成":
+        return {"ok": False, "error": "只支持修改已完成任务"}
+    new_name = _product_for_rename(task, requested_name)
+    if not new_name:
+        return {"ok": False, "error": "商品名不能为空"}
+    old_names = [
+        task_display_product_name(task),
+        task.get("product_name_detected") or "",
+        task.get("product_name_input") or "",
+    ]
+    path_map = {}
+    renamed = []
+    errors = []
+    new_output = {}
+    try:
+        new_source = task.get("source") or ""
+        for field, value in _task_file_candidates(task):
+            try:
+                if str(value) in path_map:
+                    new_path, info = path_map[str(value)], None
+                else:
+                    new_path, info = _rename_one_file_path(value, old_names, new_name)
+                if info:
+                    renamed.append(info)
+                    path_map[str(value)] = new_path
+                if field == "source":
+                    new_source = new_path
+                elif field.startswith("output_json:"):
+                    key = field.split(":", 1)[1]
+                    new_output[key] = new_path
+                elif field == "thumbnail_path":
+                    path_map[str(value)] = new_path
+            except Exception as exc:
+                errors.append(f"{field}: {exc}")
+        current_outputs = get_output_paths_for_task(task)
+        for key, value in current_outputs.items():
+            new_output.setdefault(key, path_map.get(str(value), value))
+        new_thumb = path_map.get(str(task.get("thumbnail_path") or ""), task.get("thumbnail_path") or "")
+        update_task(
+            task["id"],
+            product_name_input=new_name,
+            product_name_detected=new_name,
+            source=new_source,
+            output_json=json.dumps(new_output, ensure_ascii=False),
+            thumbnail_path=new_thumb,
+        )
+        _update_history_excel_for_rename(task, new_name, path_map)
+    except Exception as exc:
+        errors.append(str(exc))
+    return {"ok": not errors, "task_id": int(task_id), "product_name": new_name, "renamed": renamed, "errors": errors}
 
 # =========================
 # Routes
@@ -3567,6 +5120,27 @@ def logout():
 def health():
     return {"ok": True}
 
+@app.get("/manifest.json")
+def manifest_json():
+    return JSONResponse({
+        "name": "图片视频自动处理",
+        "short_name": "素材处理",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#f7f7f7",
+        "theme_color": "#111111",
+        "icons": [],
+    })
+
+@app.get("/sw.js")
+def service_worker():
+    js = """
+self.addEventListener('install', event => self.skipWaiting());
+self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+"""
+    return Response(content=js.strip(), media_type="application/javascript")
+
 @app.on_event("startup")
 def startup():
     init_db()
@@ -3606,6 +5180,12 @@ def home():
     <div class="easy-tip">上传前只需要选择：自拍图 / 自拍视频。</div>
     <a class="btn easy-big-btn" href="/easy/upload">上传文件</a>
   </div>
+  <div class="easy-card image">
+    <h2>🈶 图片文字翻译海报</h2>
+    <p>上传含日文/英文的图片，自动生成中文小红书竖版图。</p>
+    <div class="easy-tip">默认输出 1080×1440，复杂背景会用半透明标签承载中文。</div>
+    <a class="btn easy-big-btn" href="/easy/poster">生成中文海报</a>
+  </div>
 </div>
 
 <div class="easy-card camp" style="margin-top:14px;">
@@ -3644,6 +5224,8 @@ def easy_image(error: str = ""):
     <textarea name="links" placeholder="可以直接粘贴整段分享文案，例如：&#10;商品标题&#10;[楽天] #Rakutenichiba&#10;https://item.rakuten.co.jp/xxxx"></textarea>
     <label>商品名，可不填</label>
     <input name="product_name" placeholder="不填时会尽量从分享文案里自动提取">
+    <label>标签，可多选</label>
+    {render_tag_picker(compact=True)}
     <button type="submit">开始处理图片</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -3667,6 +5249,8 @@ def easy_video(error: str = ""):
     <textarea name="links" placeholder="一个或多个视频链接，一行一个：&#10;https://www.instagram.com/reel/xxxx/&#10;https://www.tiktok.com/..."></textarea>
     <label>商品名，可不填</label>
     <input name="product_name" placeholder="不填自动识别">
+    <label>标签，可多选</label>
+    {render_tag_picker(compact=True)}
     <button type="submit">开始处理视频</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -3690,6 +5274,8 @@ def easy_camp(error: str = ""):
     <textarea name="links" placeholder="一个或多个链接，一行一个"></textarea>
     <label>名称，可不填</label>
     <input name="product_name" placeholder="不填自动识别">
+    <label>标签，可多选</label>
+    {render_tag_picker(compact=True)}
     <button type="submit">开始处理露营视频</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -3707,15 +5293,17 @@ def easy_upload(error: str = ""):
   <p class="small">上传手机里的自拍图或自拍视频，可一次选择多个文件。</p>
   <form id="easy_upload_form" action="/upload" method="post" enctype="multipart/form-data" onsubmit="return validateEasyUpload(this);">
     <label>上传类型</label>
-    <select name="category" onchange="syncUploadFileInput(this, true)">
-      <option value="自拍图" selected>自拍图</option>
-      <option value="自拍视频">自拍视频</option>
-    </select>
+    <div class="tag-picker">
+      <label><input type="radio" name="category" value="自拍图" checked onchange="syncUploadFileInput(this, true)"> <span>自拍图</span></label>
+      <label><input type="radio" name="category" value="自拍视频" onchange="syncUploadFileInput(this, true)"> <span>自拍视频</span></label>
+    </div>
     <label id="upload_file_label">请选择照片，可多选</label>
     <input type="file" name="files" accept="image/*" multiple>
     <p id="upload_type_hint" class="small" style="display:none;color:#9a3412;font-weight:800;"></p>
     <label>商品名，可不填</label>
     <input name="product_name" placeholder="同一批同一商品时可填写">
+    <label>标签，可多选</label>
+    {render_tag_picker(compact=True)}
     <button type="submit">上传并处理</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -3723,6 +5311,28 @@ def easy_upload(error: str = ""):
 {alert_script}
 """
     return HTMLResponse(html_layout(body, "home"))
+
+
+@app.get("/easy/poster", response_class=HTMLResponse)
+def easy_poster(error: str = ""):
+    alert_script = f"<script>alert({json.dumps(error, ensure_ascii=False)});</script>" if error else ""
+    body = f"""
+<div class="card easy-form-card image">
+  <h2>🈶 图片文字翻译海报</h2>
+  <p class="small">上传含日文/英文的图片，自动识别文字并生成中文小红书竖版图。默认尺寸 1080×1440。</p>
+  <form action="/poster_translate_upload" method="post" enctype="multipart/form-data">
+    <label>选择图片</label>
+    <input type="file" name="file" accept="image/*" required>
+    <label>商品名 / 备注，可不填</label>
+    <input name="product_name" placeholder="例如：日文活动海报">
+    <button type="submit">生成中文海报</button>
+  </form>
+  <a class="btn btn2" href="/">返回首页</a>
+</div>
+{alert_script}
+"""
+    return HTMLResponse(html_layout(body, "home"))
+
 
 @app.get("/queue", response_class=HTMLResponse)
 def queue():
@@ -3740,14 +5350,14 @@ def queue():
   <a class="btn btn2" href="/run">启动/继续处理队列</a>
   <a class="btn btn4" href="/reset_processing">卡住时恢复队列</a>
   <a class="btn btn2" href="/queue">刷新</a>
-  <a class="btn btn4" href="/import_history">导入历史Excel</a><a class="btn btn2" href="/regen_thumbnails">补生成缩略图</a>
+  <a class="btn btn2" href="/regen_thumbnails">补生成缩略图</a>
 </div>
 <div class="card"><h2>处理中 / 等待中 / 失败</h2>{active_html}</div>
 """
     return HTMLResponse(html_layout(body, "queue"))
 
 
-def query_tasks_count(q="", status="", category="", media_kind="", today_only=False):
+def query_tasks_count(q="", status="", category="", media_kind="", today_only=False, selected_tags=None):
     init_db()
     where = ["COALESCE(status,'')<>'已删除'"]
     args = []
@@ -3767,6 +5377,7 @@ def query_tasks_count(q="", status="", category="", media_kind="", today_only=Fa
     if today_only:
         where.append("created_at LIKE ?")
         args.append(datetime.now().strftime("%Y-%m-%d") + "%")
+    _append_tag_filter(where, args, selected_tags)
     sql = "SELECT COUNT(*) c FROM tasks"
     if where:
         sql += " WHERE " + " AND ".join(where)
@@ -3774,7 +5385,7 @@ def query_tasks_count(q="", status="", category="", media_kind="", today_only=Fa
         row = conn.execute(sql, args).fetchone()
         return int(row["c"] if row else 0)
 
-def query_tasks_page(q="", status="", category="", media_kind="", today_only=False, limit=20, offset=0):
+def query_tasks_page(q="", status="", category="", media_kind="", today_only=False, selected_tags=None, limit=20, offset=0):
     init_db()
     where = ["COALESCE(status,'')<>'已删除'"]
     args = []
@@ -3794,6 +5405,7 @@ def query_tasks_page(q="", status="", category="", media_kind="", today_only=Fal
     if today_only:
         where.append("created_at LIKE ?")
         args.append(datetime.now().strftime("%Y-%m-%d") + "%")
+    _append_tag_filter(where, args, selected_tags)
     sql = "SELECT * FROM tasks"
     if where:
         sql += " WHERE " + " AND ".join(where)
@@ -3803,26 +5415,31 @@ def query_tasks_page(q="", status="", category="", media_kind="", today_only=Fal
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
 @app.get("/history", response_class=HTMLResponse)
-def history(q: str = "", status: str = "", category: str = "", media_kind: str = "", today: int = 0, view: str = "list", page: int = 1, message: str = ""):
+def history(q: str = "", status: str = "", category: str = "", media_kind: str = "", today: int = 0, tags: List[str] = Query(default=[]), view: str = "list", page: int = 1, message: str = ""):
     page_size = 20
     today_only = bool(int(today or 0))
+    selected_tags = normalize_tags(tags)
     view = view if view in ["list", "grid"] else "list"
     page = max(1, int(page or 1))
-    total = query_tasks_count(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only)
+    total = query_tasks_count(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, selected_tags=selected_tags)
     total_pages = max(1, (total + page_size - 1) // page_size)
     if page > total_pages:
         page = total_pages
     offset = (page - 1) * page_size
-    rows = query_tasks_page(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, limit=page_size, offset=offset)
+    rows = query_tasks_page(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, selected_tags=selected_tags, limit=page_size, offset=offset)
     task_html = "".join(render_task_item(t, checkbox=True) for t in rows) or '<p class="small">暂无结果。</p>'
 
     def build_url(**kwargs):
         params = {"q": q, "status": status, "category": category, "media_kind": media_kind, "today": 1 if today_only else 0, "view": view, "page": page}
-        params.update(kwargs)
+        scalar_kwargs = {k: v for k, v in kwargs.items() if k != "tags"}
+        params.update(scalar_kwargs)
         arr = []
         for k, v in params.items():
             if v:
                 arr.append(k + "=" + quote(str(v)))
+        for tag in kwargs.get("tags", selected_tags):
+            if tag:
+                arr.append("tags=" + quote(str(tag)))
         return "/history" + (("?" + "&".join(arr)) if arr else "")
 
     def chip(label, key, value):
@@ -3838,6 +5455,14 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
             active = False
             href = build_url(page=1)
         return f'<a class="history-chip {"active" if active else ""}" href="{href}">{label}</a>'
+
+    def tag_chip(tag):
+        active = tag in selected_tags
+        next_tags = [x for x in selected_tags if x != tag] if active else selected_tags + [tag]
+        return f'<a class="{"active" if active else ""}" href="{build_url(tags=next_tags, page=1)}">{h(tag)}</a>'
+
+    tag_filter_html = "".join(tag_chip(tag) for tag in TAG_OPTIONS)
+    tag_hidden_html = "".join(f'<input type="hidden" name="tags" value="{h(tag)}">' for tag in selected_tags)
 
     prev_link = build_url(page=page-1) if page > 1 else ""
     next_link = build_url(page=page+1) if page < total_pages else ""
@@ -3859,6 +5484,7 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
       <input type="hidden" name="media_kind" value="{h(media_kind)}">
       <input type="hidden" name="today" value="{1 if today_only else 0}">
       <input type="hidden" name="view" value="{h(view)}">
+      {tag_hidden_html}
       <button type="submit">搜索</button>
     </div>
   </form>
@@ -3868,6 +5494,7 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
     {chip("视频", "media_kind", "视频")}
     <a class="history-chip" href="/history">全部</a>
   </div>
+  <div class="history-tag-row">{tag_filter_html}</div>
   <div class="history-summary">
     <div class="small">共 {total} 条，每页 {page_size} 条。已选 <b id="selected_count">0</b> 个。</div>
     <div class="view-switch">
@@ -3883,6 +5510,7 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
 <div id="float_save_bar" class="float-save-bar">
   <div id="float_save_text" class="float-save-text">已选 0 个素材</div>
   <button type="button" onclick="openSaveModal()">保存到相册</button>
+  <button type="button" class="btn4" onclick="renameSelectedTasks()">改名</button>
   <button type="button" class="delete-selected-btn" onclick="deleteSelectedTasks()">删除选中</button>
 </div>
 
@@ -4033,6 +5661,23 @@ def receipt_upload(file: UploadFile = File(...)):
         conn.commit()
     message = "上传完成，请检查并修正识别结果。" if raw_text else "文件已保存；当前无可用OCR，请人工录入。"
     return RedirectResponse(f"/receipts/{receipt_id}/edit?message={quote(message)}", status_code=303)
+
+
+@app.post("/poster_translate_upload")
+def poster_translate_upload(file: UploadFile = File(...), product_name: str = Form("")):
+    try:
+        source_path = save_poster_upload(file)
+        out_dir = os.path.join(POSTER_DIR, "output")
+        os.makedirs(out_dir, exist_ok=True)
+        base = safe_filename(product_name or os.path.splitext(os.path.basename(source_path))[0], "poster")
+        poster_path = os.path.join(out_dir, f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{base}_中文海报.jpg")
+        result = generate_translated_poster(source_path, poster_path, target_size=(1080, 1440))
+        task_id = create_completed_poster_task(source_path, poster_path, product_name=product_name, translated_text=result.get("translated_text") or "")
+        return RedirectResponse(f"/preview?path={quote(poster_path, safe='')}&task_id={task_id}", status_code=303)
+    except Exception as exc:
+        logging.exception("图片文字翻译海报生成失败")
+        return RedirectResponse("/easy/poster?error=" + quote(f"生成失败：{exc}"), status_code=303)
+
 
 def receipt_input(label, name, value="", input_type="text"):
     return f'<label>{h(label)}</label><input type="{h(input_type)}" name="{h(name)}" value="{h(value if value is not None else "")}">'
@@ -4211,7 +5856,7 @@ def trash_cleanup_old():
     return RedirectResponse("/trash?message=" + quote(message), status_code=303)
 
 @app.post("/submit_links")
-def submit_links(category: str = Form(""), links: str = Form(""), product_name: str = Form(""), crf: str = Form(""), preset: str = Form("")):
+def submit_links(category: str = Form(""), links: str = Form(""), product_name: str = Form(""), crf: str = Form(""), preset: str = Form(""), tags: List[str] = Form(default=[])):
     category = str(category or "").strip()
     if not category or category == "自动识别":
         return RedirectResponse("/easy/image?error=" + quote("请选择任务类型"), status_code=303)
@@ -4230,7 +5875,7 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
     for item in items:
         original_url = str(item.get("url") or "").strip()
         item["source_url"] = item.get("source_url") or original_url
-        item["url"] = clean_instagram_tracking_url(original_url)
+        item["url"] = clean_shared_url(original_url)
     items = expand_instagram_image_items(items, category)
     items = expand_online_page_image_items(items, category)
 
@@ -4241,16 +5886,16 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
         if category in ["线上图片"]:
             kind = item.get("media_kind") or "图片"
         elif category in ["线上视频", "露营视频"]:
-            kind = "视频"
+            kind = item.get("media_kind") or "视频"
         else:
             kind = guess_kind_from_url_or_file(link)
-        task_category = "线上视频" if category == "线上图片" and kind == "视频" else category
-        create_task(task_category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link)
+        task_category = "线上视频" if category == "线上图片" and kind == "视频" else ("露营图片" if category == "露营视频" and kind == "图片" else category)
+        create_task(task_category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link, tags=tags)
     worker_loop()
     return RedirectResponse("/", status_code=303)
 
 @app.post("/upload")
-def upload_files(category: str = Form(""), product_name: str = Form(""), files: List[UploadFile] = File(default=[])):
+def upload_files(category: str = Form(""), product_name: str = Form(""), tags: List[str] = Form(default=[]), files: List[UploadFile] = File(default=[])):
     category = str(category or "").strip()
     if category not in ["自拍图", "自拍视频"]:
         return RedirectResponse("/easy/upload?error=" + quote("请选择任务类型"), status_code=303)
@@ -4274,7 +5919,7 @@ def upload_files(category: str = Form(""), product_name: str = Form(""), files: 
             media_kind = "图片"
         elif category == "自拍视频":
             media_kind = "视频"
-        create_task(category, media_kind, "file", path, product_name=numbered_name, note="网页批量上传", batch_id=batch_id)
+        create_task(category, media_kind, "file", path, product_name=numbered_name, note="网页批量上传", batch_id=batch_id, tags=tags)
     worker_loop()
     return RedirectResponse("/", status_code=303)
 
@@ -4287,8 +5932,93 @@ def run_queue():
 def import_history():
     added, skipped = import_history_excel()
     global _last_run
-    _last_run = {"status": "导入完成", "time": now_str(), "message": f"历史Excel导入完成：新增 {added} 条，跳过 {skipped} 条。"}
+    _last_run = {"status": "DB-only", "time": now_str(), "message": EXCEL_DISABLED_MESSAGE}
     return RedirectResponse("/history", status_code=303)
+
+
+def audio_text_parallel(task):
+    original = str(task.get("audio_text_original") or "").strip()
+    zh = str(task.get("audio_text_zh") or "").strip()
+    if not original and not zh:
+        return ""
+    return f"【原文】\n{original}\n\n【简体中文】\n{zh}".strip()
+
+
+@app.get("/audio_text/{task_id}", response_class=HTMLResponse)
+def audio_text_detail(task_id: int, message: str = ""):
+    task = get_task_by_id(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    original = str(task.get("audio_text_original") or "").strip()
+    zh = str(task.get("audio_text_zh") or "").strip()
+    status = str(task.get("audio_text_status") or "未生成").strip()
+    lang = str(task.get("audio_text_lang") or "").strip()
+    err = str(task.get("audio_text_error") or "").strip()
+    updated = str(task.get("audio_text_updated_at") or "").strip()
+    title = task_display_product_name(task)
+    notice = f'<p class="ok">{h(message)}</p>' if message else ""
+    err_html = f'<p class="warn">{h(err)}</p>' if err and status in {"error", "music_only", "no_speech"} else ""
+    retranslate_disabled = "disabled" if not original else ""
+    body = f"""
+<div class="card">
+  <h2>{h(title)}｜音频文字</h2>
+  {notice}
+  <p class="small">状态：{h(status)}｜语言：{h(lang or "未知")}｜更新时间：{h(updated or "-")}</p>
+  {err_html}
+  <div class="audio-text-grid">
+    <section>
+      <h3>原文</h3>
+      <pre class="copy-box audio-copy-box">{h(original or "暂无原文")}</pre>
+      <button type="button" class="btn2" data-copy-text="{h(original)}" onclick="copyTextFromButton(this)">复制原文</button>
+      <a class="btn btn3" href="/audio_text/{task_id}/download?kind=original">下载原文TXT</a>
+    </section>
+    <section>
+      <h3>简体中文</h3>
+      <pre class="copy-box audio-copy-box">{h(zh or "暂无中文翻译")}</pre>
+      <button type="button" class="btn2" data-copy-text="{h(zh)}" onclick="copyTextFromButton(this)">复制中文</button>
+      <a class="btn btn3" href="/audio_text/{task_id}/download?kind=zh">下载中文TXT</a>
+    </section>
+  </div>
+  <div class="card-actions">
+    <a class="btn btn3" href="/audio_text/{task_id}/download?kind=parallel">下载对照TXT</a>
+    <form method="post" action="/audio_text/{task_id}/retranslate" style="display:inline">
+      <button type="submit" class="btn4" {retranslate_disabled}>重新AI翻译</button>
+    </form>
+    <a class="btn btn2" href="/history">返回历史</a>
+  </div>
+</div>
+"""
+    return HTMLResponse(html_layout(body, "history"))
+
+
+@app.get("/audio_text/{task_id}/download")
+def audio_text_download(task_id: int, kind: str = "parallel"):
+    task = get_task_by_id(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if kind == "original":
+        content = str(task.get("audio_text_original") or "")
+        suffix = "original"
+    elif kind == "zh":
+        content = str(task.get("audio_text_zh") or "")
+        suffix = "zh"
+    else:
+        content = audio_text_parallel(task)
+        suffix = "parallel"
+    filename = safe_filename(f"task_{task_id}_audio_text_{suffix}", "audio_text") + ".txt"
+    return Response(
+        content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+@app.post("/audio_text/{task_id}/retranslate")
+def audio_text_retranslate(task_id: int):
+    result = retranslate_audio_text(task_id)
+    msg = "已重新翻译中文。" if result.get("ok") else result.get("error", "重新翻译失败")
+    return RedirectResponse(f"/audio_text/{task_id}?message={quote(str(msg))}", status_code=303)
+
 
 @app.get("/thumbnail/{task_id}")
 def thumbnail(task_id: int):
@@ -4317,6 +6047,7 @@ def preview(request: Request, path: str, task_id: int = 0):
         f"&input=text&text={quote(inline_url, safe='')}"
     )
     original_url = ""
+    copy_text_button = ""
     if task_id:
         with db_connect() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
@@ -4333,6 +6064,7 @@ def preview(request: Request, path: str, task_id: int = 0):
         except Exception:
             txt = ""
         media = f'<pre class="copy-box">{h(txt)}</pre>'
+        copy_text_button = f'<button type="button" class="btn2" data-copy-text="{h(txt)}" onclick="copyTextFromButton(this)">复制文案</button>'
         tips = "文案可长按选择复制，或点击下载保存。"
     else:
         media = '<p class="warn">该文件类型不支持网页预览，请下载。</p>'
@@ -4349,6 +6081,7 @@ def preview(request: Request, path: str, task_id: int = 0):
     如果快捷指令失败，可点「iPhone打开独立页」或「保存到文件App/下载」。
   </div>
   <a class="btn btn3" href="{iphone_shortcut}">iPhone一键保存</a>
+  {copy_text_button}
   {f'<a class="btn btn4" href="{h(original_url)}" target="_blank" rel="noopener">查看原链接</a>' if original_url else ''}
   <a class="btn btn3" href="{inline_url}" target="_blank">iPhone打开独立页</a>
   <a class="btn btn2" href="/download?path={h(path)}">保存到文件App/下载</a>
@@ -4596,8 +6329,53 @@ def api_save_urls(request: Request, ids: str = "", mode: str = "image_zhaocaimao
 
 @app.get("/api/status")
 def api_status():
-    return JSONResponse({"running": _worker_running, "last_run": _last_run, "counts": task_counts()})
+    return JSONResponse({
+        "running": _worker_running,
+        "image_workers": _image_worker_running,
+        "video_workers": _video_worker_running,
+        "last_run": _last_run,
+        "counts": task_counts(),
+    })
 
 @app.get("/api/tasks")
 def api_tasks(q: str = "", status: str = "", category: str = ""):
     return JSONResponse({"counts": task_counts(), "tasks": query_tasks(q=q, status=status, category=category, limit=300)}, default=str)
+
+@app.get("/api/notifications")
+def api_notifications():
+    return JSONResponse(notification_summary())
+
+@app.post("/api/notifications/read")
+def api_notifications_read():
+    mark_notifications_read()
+    return JSONResponse({"ok": True})
+
+@app.get("/api/task_copy_text/{task_id}")
+def api_task_copy_text(task_id: int, regenerate: int = 0):
+    result = get_or_create_task_copy_text(task_id, regenerate=bool(int(regenerate or 0)))
+    status_code = 200 if result.get("ok") else 404
+    return JSONResponse(result, status_code=status_code)
+
+@app.post("/api/rename_task")
+def api_rename_task(payload: dict):
+    name = str(payload.get("product_name") or "").strip()
+    if not name:
+        return JSONResponse({"ok": False, "error": "商品名不能为空"}, status_code=400)
+    ids = []
+    for x in payload.get("ids", []):
+        try:
+            ids.append(int(x))
+        except Exception:
+            pass
+    if not ids:
+        return JSONResponse({"ok": False, "error": "请先选择任务"}, status_code=400)
+    results = [rename_completed_task(tid, name) for tid in ids]
+    failed = [r for r in results if not r.get("ok")]
+    renamed_files = sum(len(r.get("renamed") or []) for r in results)
+    if failed:
+        return JSONResponse({
+            "ok": False,
+            "error": "部分任务修改失败：" + "；".join(str(r.get("error") or r.get("errors") or "") for r in failed[:3]),
+            "results": results,
+        }, status_code=400)
+    return JSONResponse({"ok": True, "count": len(results), "renamed_files": renamed_files, "message": f"已修改 {len(results)} 个任务，重命名文件 {renamed_files} 个", "results": results})

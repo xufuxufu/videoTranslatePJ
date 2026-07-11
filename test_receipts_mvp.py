@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import warnings
 from unittest.mock import patch
@@ -21,14 +22,37 @@ warnings.simplefilter("ignore", ResourceWarning)
 class ReceiptMvpTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="receipt_mvp_test_")
+        self.old_processor_paths = {
+            "EXCEL_PATH": processor.EXCEL_PATH,
+            "HISTORY_EXCEL_PATH": processor.HISTORY_EXCEL_PATH,
+            "BACKUP_DIR": processor.BACKUP_DIR,
+        }
+        processor.EXCEL_PATH = os.path.join(self.tmp, "task.xlsx")
+        processor.HISTORY_EXCEL_PATH = os.path.join(self.tmp, "history.xlsx")
+        processor.BACKUP_DIR = os.path.join(self.tmp, "backup")
+        self.old_web_paths = {
+            "TASK_EXCEL": web.TASK_EXCEL,
+            "HISTORY_EXCEL": web.HISTORY_EXCEL,
+        }
+        web.TASK_EXCEL = processor.EXCEL_PATH
+        web.HISTORY_EXCEL = processor.HISTORY_EXCEL_PATH
         web.DB_PATH = os.path.join(self.tmp, "tasks.db")
         web.RECEIPT_DIR = os.path.join(self.tmp, "receipts")
         web.UPLOAD_IMAGE_DIR = os.path.join(self.tmp, "upload_images")
         web.UPLOAD_VIDEO_DIR = os.path.join(self.tmp, "upload_videos")
+        web._worker_running = False
+        web._image_worker_running = 0
+        web._video_worker_running = 0
+        web.image_queue.clear()
+        web.video_queue.clear()
         os.makedirs(web.RECEIPT_DIR, exist_ok=True)
         web.init_db()
 
     def tearDown(self):
+        for key, value in getattr(self, "old_processor_paths", {}).items():
+            setattr(processor, key, value)
+        for key, value in getattr(self, "old_web_paths", {}).items():
+            setattr(web, key, value)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ResourceWarning)
             gc.collect()
@@ -39,6 +63,13 @@ class ReceiptMvpTests(unittest.TestCase):
             task_cols = {x["name"] for x in conn.execute("PRAGMA table_info(tasks)")}
             tables = {x["name"] for x in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self.assertIn("source_url", task_cols)
+        self.assertIn("tags", task_cols)
+        self.assertIn("copy_text", task_cols)
+        self.assertIn("audio_text_original", task_cols)
+        self.assertIn("audio_text_zh", task_cols)
+        self.assertIn("audio_text_status", task_cols)
+        self.assertIn("audio_text_is_music_only", task_cols)
+        self.assertIn("notifications", tables)
         with web.db_connect() as conn:
             receipt_cols = {x["name"] for x in conn.execute("PRAGMA table_info(receipts)")}
         self.assertIn("preprocessed_image_path", receipt_cols)
@@ -167,9 +198,22 @@ No:0002
         self.assertIn('class="page-home-dashboard"', home_html)
         self.assertIn("@media(max-width:768px)", layout_html)
         self.assertIn('accept="image/*"', upload_html)
+        self.assertIn('type="radio" name="category" value="自拍图" checked', upload_html)
+        self.assertIn('type="radio" name="category" value="自拍视频"', upload_html)
+        self.assertIn('#急', upload_html)
         self.assertNotIn('accept="image/*,video/*"', upload_html)
+        self.assertNotIn("<select name=\"category\"", upload_html)
         self.assertNotIn("capture=", upload_html.lower())
         self.assertIn("files.accept = isVideo ? 'video/*' : 'image/*'", layout_html)
+        self.assertIn("notify_count", layout_html)
+        self.assertIn("navigator.setAppBadge", layout_html)
+        self.assertIn("navigator.clearAppBadge", layout_html)
+        self.assertIn("await navigator.setAppBadge(0)", layout_html)
+        self.assertIn("复制失败，请长按手动复制。", layout_html)
+        self.assertIn("document.execCommand('copy')", layout_html)
+        self.assertIn("confirmLogout", layout_html)
+        self.assertIn("serviceWorker", layout_html)
+        self.assertIn("/manifest.json", layout_html)
 
     def test_instagram_url_normalization_and_eight_sidecars(self):
         expected = "https://www.instagram.com/p/DZ3nNDHETD-/"
@@ -213,18 +257,30 @@ No:0002
         with open(cookie_file, "w", encoding="utf-8") as stream:
             stream.write("# Netscape HTTP Cookie File\n")
         base_cmd = ["python", "-m", "yt_dlp", "-J"]
-        with patch.dict(os.environ, {"IG_COOKIE_FILE": cookie_file}, clear=False):
+        with patch.dict(os.environ, {"IG_COOKIE_FILE": cookie_file}, clear=False), self.assertLogs(level="INFO") as cookie_logs:
             commands = web.build_instagram_ytdlp_commands(base_cmd, "https://www.instagram.com/p/DZ3nNDHETD-/")
         self.assertEqual(len(commands), 1)
         self.assertIn("--cookies", commands[0][0])
         self.assertIn(cookie_file, commands[0][0])
         self.assertNotIn("--cookies-from-browser", commands[0][0])
+        self.assertIn("cookie_file_path=", "\n".join(cookie_logs.output))
+        self.assertIn("exists=true", "\n".join(cookie_logs.output))
+        self.assertIn("cookie_mode=file", "\n".join(cookie_logs.output))
+
+        default_cookie = os.path.join(self.tmp, "ig_cookies.txt")
+        with open(default_cookie, "w", encoding="utf-8") as stream:
+            stream.write("# Netscape HTTP Cookie File\n")
+        with patch.dict(os.environ, {}, clear=True), patch.object(web, "DEFAULT_IG_COOKIE_FILE", default_cookie):
+            default_commands = web.build_instagram_ytdlp_commands(base_cmd, "https://www.instagram.com/p/DZ3nNDHETD-/")
+        self.assertIn("--cookies", default_commands[0][0])
+        self.assertIn(default_cookie, default_commands[0][0])
+        self.assertNotIn("--cookies-from-browser", default_commands[0][0])
 
         missing_cookie = os.path.join(self.tmp, "missing-cookies.txt")
         with patch.dict(os.environ, {"IG_COOKIE_FILE": missing_cookie}, clear=False), self.assertLogs(level="WARNING") as missing_logs:
             missing_commands = web.build_instagram_ytdlp_commands(base_cmd, "https://www.instagram.com/p/DZ3nNDHETD-/")
         self.assertIn("IG_COOKIE_FILE不存在或不是文件", "\n".join(missing_logs.output))
-        self.assertFalse(any("--cookies-from-browser" in command for command, _ in missing_commands))
+        self.assertTrue(any("--cookies-from-browser" in command for command, _ in missing_commands))
 
         videos = [
             {"id": f"video-{index}", "ext": "mp4", "url": f"https://cdn.example/video-{index}.mp4"}
@@ -315,6 +371,48 @@ No:0002
         self.assertEqual(headers["X-CSRFToken"], "test-csrf")
         self.assertIn("sessionid=test-session", headers["Cookie"])
 
+    def test_instagram_carousel_uses_max_display_resources_and_expands_all(self):
+        nodes = [
+            {"__typename": "GraphImage", "id": "img1", "display_resources": [
+                {"src": "https://cdn.example/small1.jpg", "config_width": 320, "config_height": 320},
+                {"src": "https://cdn.example/large1.jpg", "config_width": 1440, "config_height": 1800},
+            ]},
+            {"__typename": "GraphImage", "id": "img2", "display_resources": [
+                {"src": "https://cdn.example/small2.jpg", "config_width": 320, "config_height": 320},
+                {"src": "https://cdn.example/large2.jpg", "config_width": 1080, "config_height": 1350},
+            ]},
+        ]
+        sidecar = {"xdt_shortcode_media": {"edge_sidecar_to_children": {"edges": [{"node": node} for node in nodes]}}}
+        items = web.extract_instagram_media_items_from_data(sidecar, log_items=False)
+        urls = [item["url"] for item in items]
+        self.assertEqual(urls, ["https://cdn.example/large1.jpg", "https://cdn.example/large2.jpg"])
+        with patch.object(web, "extract_instagram_image_urls", return_value=urls):
+            expanded = web.expand_instagram_image_items([{"url": "https://www.instagram.com/p/Cfd2LI-JyFr/", "title": "carousel"}], "线上图片")
+        self.assertEqual(len(expanded), 2)
+        self.assertEqual(expanded[0]["media_kind"], "图片")
+
+    def test_instagram_carousel_hash_dedupe(self):
+        class FakeResponse:
+            def __init__(self, content):
+                self.content = content
+            def raise_for_status(self):
+                return None
+        contents = {
+            "https://cdn.example/a.jpg": b"same",
+            "https://cdn.example/b.jpg": b"same",
+            "https://cdn.example/c.jpg": b"other",
+        }
+        def fake_get(url, **kwargs):
+            return FakeResponse(contents[url])
+        items = [
+            {"index": 1, "media_type": "image", "url": "https://cdn.example/a.jpg", "media_id": "a"},
+            {"index": 2, "media_type": "image", "url": "https://cdn.example/b.jpg", "media_id": "b"},
+            {"index": 3, "media_type": "image", "url": "https://cdn.example/c.jpg", "media_id": "c"},
+        ]
+        with patch.object(web.requests, "get", side_effect=fake_get):
+            deduped = web.dedupe_instagram_media_items_by_download_hash(items, page_url="https://www.instagram.com/p/Cfd2LI-JyFr/")
+        self.assertEqual([item["url"] for item in deduped], ["https://cdn.example/a.jpg", "https://cdn.example/c.jpg"])
+
     def test_instagram_cdn_direct_video_preserves_query_and_expiry_error(self):
         url = "https://scontent-nrt1-1.cdninstagram.com/v/t50/media.mp4?token=abcdefghijklmnopqrstuvwxyz&oe=123456"
         output = os.path.join(self.tmp, "direct.mp4")
@@ -347,6 +445,28 @@ No:0002
         with patch.object(processor.requests, "get", return_value=FakeResponse(403)):
             with self.assertRaisesRegex(RuntimeError, "CDN直链可能过期"):
                 processor.download_direct_media(url, output, expected_kind="视频")
+
+    def test_instagram_video_download_friendly_cookie_errors_and_no_update(self):
+        commands = []
+        def fake_run_cmd(cmd, error_msg=""):
+            commands.append(cmd)
+            raise RuntimeError(
+                "ERROR: empty media response; Failed to decrypt with DPAPI; "
+                "Could not copy Chrome cookie database; yt-dlp is older than 90 days"
+            )
+        with patch.dict(os.environ, {"IG_COOKIE_FILE": os.path.join(self.tmp, "missing.txt")}, clear=False), \
+                patch.object(processor, "AUTO_TRY_BROWSER_COOKIES_FOR_INSTAGRAM", False), \
+                patch.object(processor, "run_cmd_with_error_detail", side_effect=fake_run_cmd):
+            with self.assertRaises(RuntimeError) as ctx:
+                processor.download_video("https://www.instagram.com/reel/DaQEzURh-jO/?igsh=test", os.path.join(self.tmp, "out.mp4"))
+        message = str(ctx.exception)
+        self.assertIn("视频下载失败", message)
+        self.assertIn("Instagram 未返回媒体", message)
+        self.assertIn("dev 目录 ig_cookies.txt", message)
+        self.assertNotIn("Failed to decrypt with DPAPI", message)
+        self.assertTrue(commands)
+        self.assertTrue(all("--no-update" in command for command in commands))
+        self.assertFalse(any("--cookies-from-browser" in command for command in commands))
 
     def test_image_and_video_watermark_safe_margin(self):
         self.assertEqual(processor.watermark_draw_text("@chibakanna"), "　@chibakanna　")
@@ -418,6 +538,555 @@ No:0002
         with web.db_connect() as conn:
             row = dict(conn.execute("SELECT * FROM tasks ORDER BY id DESC LIMIT 1").fetchone())
         self.assertEqual(row["product_name_input"], "单张商品")
+
+    def test_quality_rules_for_image_and_video_filters(self):
+        self.assertGreaterEqual(processor.IMAGE_JPEG_QUALITY, 95)
+        self.assertLessEqual(processor.DEFAULT_CRF, 23)
+        source = os.path.join(self.tmp, "source.png")
+        output = os.path.join(self.tmp, "out.jpg")
+        Image.new("RGB", (800, 600), "white").save(source, format="PNG")
+        processor.process_image(source, output, "", variant="原图比例", selfie_original_ratio_resize=True)
+        with Image.open(output) as img:
+            self.assertEqual(img.size, (800, 600))
+
+        captured = []
+        def fake_resolution(path):
+            return fake_resolution.value
+        class FakeProcess:
+            def __init__(self, returncode=0, stdout="", stderr=""):
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+        def fake_subprocess_run(cmd, **kwargs):
+            captured.append(cmd)
+            if cmd and cmd[0] == "ffmpeg":
+                with open(cmd[-1], "wb") as stream:
+                    stream.write(b"video")
+            return FakeProcess()
+
+        old_resolution = processor.get_video_resolution
+        old_run = processor.subprocess.run
+        try:
+            processor.get_video_resolution = fake_resolution
+            processor.subprocess.run = fake_subprocess_run
+            fake_resolution.value = (1080, 1920)
+            processor.process_video("in1080.mp4", os.path.join(self.tmp, "v1080.mp4"), "", crf=processor.DEFAULT_CRF, ratio_label="9比16")
+            filter_1080 = captured[-1][captured[-1].index("-vf") + 1]
+            self.assertIn("gt(min(iw,ih),1080)", filter_1080)
+            self.assertNotIn("gt(ih,1080)", filter_1080)
+
+            fake_resolution.value = (1440, 2560)
+            processor.process_video("in1440.mp4", os.path.join(self.tmp, "v1440.mp4"), "", crf=processor.DEFAULT_CRF, ratio_label="9比16")
+            filter_1440 = captured[-1][captured[-1].index("-vf") + 1]
+            self.assertIn("if(lt(iw,ih),1080,-2)", filter_1440)
+        finally:
+            processor.get_video_resolution = old_resolution
+            processor.subprocess.run = old_run
+
+    def test_video_timeout_fallback_outputs_file(self):
+        output = os.path.join(self.tmp, "fallback.mp4")
+        calls = []
+        class FakeProcess:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if len(calls) == 1:
+                raise processor.subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 1)
+            with open(cmd[-1], "wb") as stream:
+                stream.write(b"video")
+            return FakeProcess()
+        with patch.object(processor, "get_video_resolution", return_value=(1920, 1080)), \
+             patch.object(processor.subprocess, "run", side_effect=fake_run):
+            processor.process_video("input.mp4", output, "", crf=processor.DEFAULT_CRF, preset="slow", ratio_label="9比16")
+        self.assertTrue(os.path.getsize(output) > 0)
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn("faster", calls[1])
+
+    def test_tags_save_display_and_history_filter(self):
+        image_id = web.create_task("线上图片", "图片", "url", "https://example.com/a.jpg", product_name="标签商品", tags=["#急", "#上货"])
+        video_id = web.create_task("线上视频", "视频", "url", "https://example.com/a.mp4", product_name="无关视频", tags=["#不急"])
+        with web.db_connect() as conn:
+            image_row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (image_id,)).fetchone())
+            video_row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (video_id,)).fetchone())
+        self.assertEqual(web.tags_from_db(image_row["tags"]), ["#急", "#上货"])
+        self.assertIn("#急", web.render_task_item(image_row))
+        self.assertIn("#上货", web.render_task_item(image_row))
+        self.assertNotIn("#急", web.render_task_item(video_row))
+        html = web.history(tags=["#急"]).body.decode("utf-8")
+        self.assertIn("标签商品", html)
+        self.assertNotIn("无关视频", html)
+
+    def test_sales_tag_save_display_and_history_filter(self):
+        task_id = web.create_task("线上图片", "图片", "url", "https://example.com/sales.jpg", product_name="带货商品", tags=["带货用"])
+        with web.db_connect() as conn:
+            row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+        self.assertEqual(web.tags_from_db(row["tags"]), ["#带货用"])
+        self.assertIn("#带货用", web.render_task_item(row))
+        html = web.history(tags=["#带货用"]).body.decode("utf-8")
+        self.assertIn("带货商品", html)
+        self.assertIn("#带货用", html)
+
+    def test_excel_disabled_functions_do_not_touch_xlsx(self):
+        os.makedirs(os.path.dirname(processor.HISTORY_EXCEL_PATH), exist_ok=True)
+        os.makedirs(os.path.dirname(processor.EXCEL_PATH), exist_ok=True)
+        with open(processor.HISTORY_EXCEL_PATH, "wb") as stream:
+            stream.write(os.urandom(256))
+        with open(processor.EXCEL_PATH, "wb") as stream:
+            stream.write(os.urandom(512))
+        history_before = open(processor.HISTORY_EXCEL_PATH, "rb").read()
+        task_before = open(processor.EXCEL_PATH, "rb").read()
+        self.assertEqual(processor.ensure_history_excel_template(), "")
+        processor.ensure_excel_template()
+        processor.backup_excel()
+        processor.append_uploads_to_excel()
+        processor.append_rows_to_history([{"备注": "DB任务ID:1"}])
+        processor.process_excel_once()
+        self.assertEqual(open(processor.HISTORY_EXCEL_PATH, "rb").read(), history_before)
+        self.assertEqual(open(processor.EXCEL_PATH, "rb").read(), task_before)
+        self.assertFalse([name for name in os.listdir(os.path.dirname(processor.EXCEL_PATH)) if ".broken_" in name])
+
+    def test_openpyxl_not_imported_by_runtime_modules(self):
+        import sys
+        self.assertNotIn("openpyxl", sys.modules)
+        self.assertFalse(hasattr(processor, "load_workbook"))
+        self.assertFalse(hasattr(web, "load_workbook"))
+
+    def test_web_excel_bridge_functions_are_noops(self):
+        os.makedirs(os.path.dirname(web.TASK_EXCEL), exist_ok=True)
+        with open(web.TASK_EXCEL, "wb") as stream:
+            stream.write(b"broken task xlsx")
+        before = open(web.TASK_EXCEL, "rb").read()
+        web.ensure_task_excel()
+        web.clear_task_excel_and_write_one({"id": 1})
+        web.clear_task_excel_and_write_many([{"id": 1}])
+        self.assertEqual(open(web.TASK_EXCEL, "rb").read(), before)
+        self.assertEqual(web.read_history_all(), [])
+        self.assertEqual(web.history_count_safe(), 0)
+
+    def test_db_only_worker_updates_task_without_excel(self):
+        task_id = web.create_task("线上图片", "图片", "url", "https://example.com/a.jpg", product_name="DB商品")
+        task = web.get_task_by_id(task_id)
+        old_process_row = processor.process_row
+        old_thumb = web.make_task_thumbnail
+        def fake_process_row(ws, row, header_map, seq_counter):
+            processor.set_cell(ws, row, header_map, "处理状态", "已完成")
+            processor.set_cell(ws, row, header_map, "识别商品名", "DB商品识别")
+            processor.set_cell(ws, row, header_map, "task_id", "dbonly-task")
+            processor.set_cell(ws, row, header_map, "成品图片路径（原图）", "")
+            return seq_counter
+        try:
+            processor.process_row = fake_process_row
+            web.make_task_thumbnail = lambda task_id, outputs: ""
+            web.run_processor_for_task(task)
+        finally:
+            processor.process_row = old_process_row
+            web.make_task_thumbnail = old_thumb
+        done = web.get_task_by_id(task_id)
+        self.assertEqual(done["status"], "已完成")
+        self.assertEqual(done["product_name_detected"], "DB商品识别")
+        self.assertEqual(done["history_task_id"], "dbonly-task")
+
+    def test_db_only_online_image_instagram_post_expands_mixed_media(self):
+        original_url = "https://www.instagram.com/p/DaPwMwNkxFk/?img_index=9&igsh=test"
+        task_id = web.create_task("线上图片", "图片", "url", original_url, product_name="IG组图")
+        media = [
+            {"url": "https://cdn.example/01.jpg", "title": "IG 01_03", "source_url": web.normalize_instagram_url(original_url), "media_kind": "图片"},
+            {"url": "https://cdn.example/02.mp4", "title": "IG 02_03", "source_url": web.normalize_instagram_url(original_url), "media_kind": "视频"},
+            {"url": "https://cdn.example/03.jpg", "title": "IG 03_03", "source_url": web.normalize_instagram_url(original_url), "media_kind": "图片"},
+        ]
+        old_expand = web.expand_instagram_image_items
+        old_process_row = processor.process_row
+        old_thumb = web.make_task_thumbnail
+        try:
+            web.expand_instagram_image_items = lambda items, category: media
+            web.make_task_thumbnail = lambda task_id, outputs: ""
+            def fake_process_row(ws, row, header_map, seq_counter):
+                processor.set_cell(ws, row, header_map, "处理状态", "已完成")
+                processor.set_cell(ws, row, header_map, "识别商品名", "IG组图")
+                processor.set_cell(ws, row, header_map, "task_id", "ig-db-only")
+                return seq_counter
+            processor.process_row = fake_process_row
+            web.run_processor_for_task(web.get_task_by_id(task_id))
+        finally:
+            web.expand_instagram_image_items = old_expand
+            processor.process_row = old_process_row
+            web.make_task_thumbnail = old_thumb
+        with web.db_connect() as conn:
+            rows = [dict(row) for row in conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()]
+        self.assertEqual(rows[0]["source"], "https://cdn.example/01.jpg")
+        self.assertEqual(rows[0]["source_url"], web.normalize_instagram_url(original_url))
+        self.assertEqual(rows[1]["media_kind"], "视频")
+        self.assertEqual(rows[1]["category"], "线上视频")
+        self.assertEqual(rows[2]["media_kind"], "图片")
+
+    def test_restart_dev_bat_only_targets_8013(self):
+        bat_path = os.path.join(os.path.dirname(__file__), "restart_web_dev_8013_py314.bat")
+        with open(bat_path, "r", encoding="utf-8") as stream:
+            content = stream.read()
+        self.assertIn("chcp 65001", content)
+        self.assertIn("PYTHONIOENCODING=utf-8", content)
+        self.assertIn("LocalPort 8013", content)
+        self.assertIn("--port 8013", content)
+        self.assertIn("127.0.0.1:8013/health", content)
+        self.assertNotIn("LocalPort 8000", content)
+        self.assertNotIn("--port 8000", content)
+
+    def test_rakuten_android_share_text_extracts_item_url(self):
+        text = """すてきな商品
+[楽天] #Rakutenichiba
+https://item.rakuten.co.jp/i-d-collection/turlin/?scid=wi_ich_androidapp_item_share
+"""
+        items = web.split_share_blocks(text)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["url"], "https://item.rakuten.co.jp/i-d-collection/turlin/?scid=wi_ich_androidapp_item_share")
+        self.assertEqual(items[0]["title"], "すてきな商品")
+
+    def test_rakuten_item_page_extracts_multiple_images_and_queues_all(self):
+        html = """
+<html><head>
+<meta property="og:image" content="https://shop.r10s.jp/i-d-collection/cabinet/main.jpg">
+<script type="application/ld+json">{"@type":"Product","image":["https://shop.r10s.jp/i-d-collection/cabinet/main.jpg","https://shop.r10s.jp/i-d-collection/cabinet/detail01.jpg"]}</script>
+</head><body>
+<div class="itemDescription"><img src="//shop.r10s.jp/i-d-collection/cabinet/detail02.jpg"><img src="/com/img/icon.gif"></div>
+</body></html>
+"""
+        urls = processor.extract_image_urls_from_html("https://item.rakuten.co.jp/i-d-collection/turlin/", html, limit=10)
+        self.assertEqual(urls, [
+            "https://shop.r10s.jp/i-d-collection/cabinet/main.jpg",
+            "https://shop.r10s.jp/i-d-collection/cabinet/detail01.jpg",
+            "https://shop.r10s.jp/i-d-collection/cabinet/detail02.jpg",
+        ])
+
+        old_extract = web.extract_image_urls_from_page
+        old_worker = web.worker_loop
+        old_get = web.requests.get
+        web.extract_image_urls_from_page = lambda url, limit=60: urls
+        web.worker_loop = lambda: (True, "test")
+        class FakeImageResponse:
+            def __init__(self, url):
+                self.content = ("image:" + url).encode("utf-8")
+            def raise_for_status(self):
+                return None
+        web.requests.get = lambda url, **kwargs: FakeImageResponse(url)
+        try:
+            response = web.submit_links(
+                category="线上图片",
+                links="商品\nhttps://item.rakuten.co.jp/i-d-collection/turlin/?scid=wi_ich_androidapp_item_share",
+                product_name="",
+                crf="",
+                preset="",
+                tags=[],
+            )
+        finally:
+            web.extract_image_urls_from_page = old_extract
+            web.worker_loop = old_worker
+            web.requests.get = old_get
+        self.assertEqual(response.status_code, 303)
+        with web.db_connect() as conn:
+            rows = [dict(x) for x in conn.execute("SELECT * FROM tasks ORDER BY id").fetchall()]
+        self.assertEqual([row["source"] for row in rows], urls)
+        self.assertEqual(len(rows), 3)
+
+    def test_rakuten_url_normalization_dedupes_size_queries(self):
+        html = """
+<img src="http://shop.r10s.jp/i-d-collection/cabinet/main.jpg?width=200&amp;height=200&_ex=128x128">
+<img src="https://shop.r10s.jp/i-d-collection/cabinet/main.jpg?height=900&width=900">
+"""
+        urls = processor.extract_image_urls_from_html("https://item.rakuten.co.jp/i-d-collection/turlin/", html, limit=10)
+        self.assertEqual(len(urls), 1)
+        self.assertEqual(processor.normalize_extracted_image_url(urls[0]), "https://shop.r10s.jp/i-d-collection/cabinet/main.jpg")
+
+    def test_rakuten_srcset_data_src_description_extracts(self):
+        html = """
+<div class="スマホ商品説明">
+  <img data-src="//shop.r10s.jp/i-d-collection/cabinet/sp01.jpg?width=300">
+  <img data-original="https://shop.r10s.jp/i-d-collection/cabinet/detail01.jpg">
+  <img srcset="https://shop.r10s.jp/i-d-collection/cabinet/detail02_1x.jpg 1x, https://shop.r10s.jp/i-d-collection/cabinet/detail02_2x.jpg 2x">
+</div>
+"""
+        urls = processor.extract_image_urls_from_html("https://item.rakuten.co.jp/i-d-collection/turlin/", html, limit=10)
+        self.assertIn("https://shop.r10s.jp/i-d-collection/cabinet/sp01.jpg?width=300", urls)
+        self.assertIn("https://shop.r10s.jp/i-d-collection/cabinet/detail01.jpg", urls)
+        self.assertIn("https://shop.r10s.jp/i-d-collection/cabinet/detail02_2x.jpg", urls)
+
+    def test_rakuten_download_hash_dedupes_same_image(self):
+        class FakeImageResponse:
+            content = b"same image bytes"
+            def raise_for_status(self):
+                return None
+        with patch.object(web.requests, "get", return_value=FakeImageResponse()):
+            urls = web.dedupe_image_urls_by_download_hash([
+                "https://shop.r10s.jp/a/main.jpg",
+                "https://image.rakuten.co.jp/a/main.jpg?width=800",
+            ], page_url="https://item.rakuten.co.jp/a/b/")
+        self.assertEqual(urls, ["https://shop.r10s.jp/a/main.jpg"])
+
+    def test_video_no_audio_does_not_crash(self):
+        video_path = os.path.join(self.tmp, "video.mp4")
+        with open(video_path, "wb") as stream:
+            stream.write(b"not real video")
+        task_id = web.create_task("线上视频", "视频", "file", video_path, product_name="视频")
+        task = web.get_task_by_id(task_id)
+        with patch.object(web, "extract_audio_with_ffmpeg", return_value=(False, "no audio")):
+            result = web.process_task_audio_text(task, {"成品视频路径（原视频）": video_path})
+        self.assertEqual(result["status"], "no_audio")
+        row = web.get_task_by_id(task_id)
+        self.assertEqual(row["audio_text_status"], "no_audio")
+        self.assertFalse(row["audio_text_original"])
+
+    def test_reel_audio_finds_latest_video_in_output_dir(self):
+        out_dir = os.path.join(self.tmp, "outputs", "task1")
+        os.makedirs(out_dir, exist_ok=True)
+        video_path = os.path.join(out_dir, "latest.mp4")
+        with open(video_path, "wb") as stream:
+            stream.write(b"video")
+        task_id = web.create_task("线上视频", "视频", "url", "https://www.instagram.com/reel/DaK6UAmPkRg/", product_name="韩文视频")
+        task = web.get_task_by_id(task_id)
+        outputs = {"文案路径": os.path.join(out_dir, "copy.txt")}
+        with open(outputs["文案路径"], "w", encoding="utf-8") as stream:
+            stream.write("copy")
+        self.assertEqual(web.preferred_video_output_path(outputs, task=task), video_path)
+        with patch.object(web, "extract_audio_with_ffmpeg", return_value=(True, "")), \
+             patch.object(web, "transcribe_audio_local", return_value={"text": "이 제품은 가볍고 사용하기 좋아요.", "language": "ko", "source": "test"}), \
+             patch.object(web, "ai_analyze_audio_text", return_value={"status": "translated", "content_type": "商品介绍", "zh": "这款产品轻便好用。"}):
+            result = web.process_task_audio_text(task, outputs)
+        self.assertEqual(result["status"], "translated")
+        row = web.get_task_by_id(task_id)
+        self.assertEqual(row["audio_text_lang"], "ko")
+        self.assertIn("이 제품", row["audio_text_original"])
+        self.assertEqual(row["audio_text_zh"], "这款产品轻便好用。")
+
+    def test_music_or_lyrics_marked_without_body(self):
+        video_path = os.path.join(self.tmp, "music.mp4")
+        with open(video_path, "wb") as stream:
+            stream.write(b"video")
+        task_id = web.create_task("线上视频", "视频", "file", video_path, product_name="音乐")
+        task = web.get_task_by_id(task_id)
+        with patch.object(web, "extract_audio_with_ffmpeg", return_value=(True, "")), \
+             patch.object(web, "transcribe_audio_local", return_value={"text": "ラララ ラララ 歌詞", "language": "ja", "source": "test"}), \
+             patch.object(web, "ai_analyze_audio_text", return_value={"status": "music_only", "content_type": "音乐歌词", "zh": ""}):
+            web.process_task_audio_text(task, {"成品视频路径（原视频）": video_path})
+        row = web.get_task_by_id(task_id)
+        self.assertEqual(row["audio_text_status"], "music_only")
+        self.assertEqual(row["audio_text_is_music_only"], 1)
+        self.assertFalse(row["audio_text_original"])
+        self.assertFalse(row["audio_text_zh"])
+
+    def test_japanese_product_audio_saves_original_and_chinese(self):
+        video_path = os.path.join(self.tmp, "intro.mp4")
+        with open(video_path, "wb") as stream:
+            stream.write(b"video")
+        task_id = web.create_task("线上视频", "视频", "file", video_path, product_name="商品介绍")
+        task = web.get_task_by_id(task_id)
+        original = "こちらは軽くて使いやすいバッグです。"
+        zh = "这是一款轻便好用的包。"
+        with patch.object(web, "extract_audio_with_ffmpeg", return_value=(True, "")), \
+             patch.object(web, "transcribe_audio_local", return_value={"text": original, "language": "ja", "source": "test"}), \
+             patch.object(web, "ai_analyze_audio_text", return_value={"status": "translated", "content_type": "商品介绍", "zh": zh}):
+            web.process_task_audio_text(task, {"成品视频路径（原视频）": video_path})
+        row = web.get_task_by_id(task_id)
+        web.update_task(task_id, status="已完成")
+        row = web.get_task_by_id(task_id)
+        self.assertEqual(row["audio_text_status"], "translated")
+        self.assertEqual(row["audio_text_original"], original)
+        self.assertEqual(row["audio_text_zh"], zh)
+        self.assertIn("音频文字", web.render_task_item(row))
+        self.assertIn(original, web.audio_text_detail(task_id).body.decode("utf-8"))
+
+    def test_retranslate_only_updates_chinese(self):
+        task_id = web.create_task("线上视频", "视频", "file", os.path.join(self.tmp, "v.mp4"), product_name="重翻")
+        original = "This bag is light and easy to use."
+        web.update_task(task_id, audio_text_original=original, audio_text_zh="旧中文", audio_text_lang="en", audio_text_status="translated")
+        with patch.object(web, "translate_audio_text", return_value="新的中文"), \
+             patch.object(web, "transcribe_audio_local", side_effect=AssertionError("ASR should not run")):
+            result = web.retranslate_audio_text(task_id)
+        self.assertTrue(result["ok"])
+        row = web.get_task_by_id(task_id)
+        self.assertEqual(row["audio_text_original"], original)
+        self.assertEqual(row["audio_text_zh"], "新的中文")
+
+    def test_image_queue_not_blocked_by_video_queue(self):
+        image_id = web.create_task("自拍图", "图片", "file", os.path.join(self.tmp, "image.jpg"), product_name="图片任务")
+        video_id = web.create_task("自拍视频", "视频", "file", os.path.join(self.tmp, "video.mp4"), product_name="视频任务")
+        video_started = []
+        video_release = []
+
+        def fake_batch(tasks):
+            for task in tasks:
+                web.update_task(task["id"], status="已完成", finished_at=web.now_str())
+            return len(tasks)
+
+        def fake_one(task):
+            video_started.append(task["id"])
+            end = time.time() + 1.0
+            while not video_release and time.time() < end:
+                time.sleep(0.02)
+            web.update_task(task["id"], status="已完成", finished_at=web.now_str())
+
+        old_batch = web.run_processor_for_tasks_batch
+        old_one = web.run_processor_for_task
+        try:
+            web.run_processor_for_tasks_batch = fake_batch
+            web.run_processor_for_task = fake_one
+            web.worker_loop()
+            deadline = time.time() + 2
+            image_done = False
+            while time.time() < deadline:
+                with web.db_connect() as conn:
+                    row = conn.execute("SELECT status FROM tasks WHERE id=?", (image_id,)).fetchone()
+                if row and row["status"] == "已完成":
+                    image_done = True
+                    break
+                time.sleep(0.03)
+            self.assertTrue(image_done)
+            deadline = time.time() + 2
+            while not video_started and time.time() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(video_started)
+        finally:
+            video_release.append(True)
+            web.run_processor_for_tasks_batch = old_batch
+            web.run_processor_for_task = old_one
+            time.sleep(0.1)
+
+    def test_rename_completed_task_and_files(self):
+        old_name = "旧商品 01_02"
+        file_path = os.path.join(self.tmp, "20260628_120000_旧商品_01_02_招财猫_1比1.jpg")
+        with open(file_path, "wb") as stream:
+            stream.write(b"image")
+        task_id = web.create_task("自拍图", "图片", "file", file_path, product_name=old_name, tags=["#千羽"])
+        web.update_task(task_id, status="已完成", product_name_detected=old_name, output_json=json.dumps({"成品图片路径（招财猫_1比1）": file_path}, ensure_ascii=False))
+        result = web.rename_completed_task(task_id, "新商品")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["product_name"], "新商品01_02")
+        with web.db_connect() as conn:
+            row = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+        self.assertIn("新商品01_02", os.path.basename(row["source"]))
+        self.assertTrue(os.path.exists(row["source"]))
+        self.assertFalse(os.path.exists(file_path))
+
+    def test_batch_rename_preserves_suffix_and_more_versions(self):
+        ids = []
+        before_keys = []
+        for index in range(1, 5):
+            old_name = f"面包超人{index:02d}_04"
+            img = os.path.join(self.tmp, f"20260628_120000_面包超人{index:02d}_04_招财猫_1比1.jpg")
+            vid = os.path.join(self.tmp, f"20260628_120000_面包超人{index:02d}_04_招财猫_原图比例.jpg")
+            with open(img, "wb") as stream:
+                stream.write(b"image")
+            with open(vid, "wb") as stream:
+                stream.write(b"image2")
+            output = {
+                "成品图片路径（招财猫_1比1）": img,
+                "成品图片路径（招财猫_原图比例）": vid,
+                "文案路径": os.path.join(self.tmp, f"copy_{index}.txt"),
+            }
+            with open(output["文案路径"], "w", encoding="utf-8") as stream:
+                stream.write("标题：测试\n\n正文：测试\n\n话题：#测试")
+            task_id = web.create_task("自拍图", "图片", "file", img, product_name=old_name)
+            web.update_task(task_id, status="已完成", product_name_detected=old_name, output_json=json.dumps(output, ensure_ascii=False))
+            ids.append(task_id)
+            before_keys.append(list(output.keys()))
+
+        results = [web.rename_completed_task(tid, "奶油兔") for tid in ids]
+        self.assertTrue(all(r["ok"] for r in results), results)
+        with web.db_connect() as conn:
+            rows = [dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()) for tid in ids]
+        self.assertEqual([r["product_name_detected"] for r in rows], [f"奶油兔{i:02d}_04" for i in range(1, 5)])
+        for row, keys in zip(rows, before_keys):
+            outputs = json.loads(row["output_json"])
+            self.assertEqual(list(outputs.keys()), keys)
+            html = web.render_task_item(row, checkbox=False)
+            self.assertIn("图片招财猫1比1", html)
+            self.assertIn("图片招财猫原图比例", html)
+            self.assertNotIn("奶油兔招财猫", html)
+            self.assertIn("更多版本", html)
+
+    def test_history_title_two_lines_and_pencil_css(self):
+        html = web.html_layout("", "history")
+        self.assertIn("-webkit-line-clamp:2", html)
+        self.assertIn("task-title-text", html)
+        self.assertIn("font-size:17px", html)
+        self.assertIn("height:auto!important", html)
+        self.assertIn("max-height:calc(2 * 1.35em)", html)
+
+    def test_copy_text_cached_simplified_and_limited_tags(self):
+        task_id = web.create_task("线上图片", "图片", "url", "https://example.com/a.jpg", product_name="繁體貓")
+        web.update_task(task_id, status="已完成", product_name_detected="繁體貓")
+        first = web.get_or_create_task_copy_text(task_id)
+        second = web.get_or_create_task_copy_text(task_id)
+        regen = web.get_or_create_task_copy_text(task_id, regenerate=True)
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["text"], first["text"])
+        self.assertNotEqual(regen["text"], "")
+        self.assertNotIn("這", regen["text"])
+        tag_line = regen["text"].split("话题：")[-1]
+        tags = [x for x in tag_line.split() if x.startswith("#")]
+        self.assertLessEqual(len(tags), 5)
+        self.assertIn("复制文案", web.render_task_item(dict(web.db_connect().execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()), checkbox=False))
+        text_path = os.path.join(self.tmp, "文案.txt")
+        with open(text_path, "w", encoding="utf-8") as stream:
+            stream.write(first["text"])
+        old_sync = web.SYNC_OUTPUT_DIR
+        try:
+            web.SYNC_OUTPUT_DIR = self.tmp
+            class FakeRequest:
+                def url_for(self, name):
+                    return f"http://testserver/{name}"
+            detail = web.preview(FakeRequest(), text_path, task_id=task_id).body.decode("utf-8")
+        finally:
+            web.SYNC_OUTPUT_DIR = old_sync
+        self.assertIn("复制文案", detail)
+        self.assertIn("copyTextFromButton", detail)
+
+    def test_copy_text_regenerate_varies_five_times(self):
+        task_id = web.create_task("露营视频", "视频", "url", "https://example.com/camp.mp4", product_name="露营灯")
+        web.update_task(task_id, status="已完成", product_name_detected="露营灯")
+        texts = []
+        with patch.object(web, "ai_generate_copy_text", return_value=""):
+            for _ in range(5):
+                texts.append(web.get_or_create_task_copy_text(task_id, regenerate=True)["text"])
+        self.assertGreater(len(set(texts)), 1)
+        self.assertTrue(any("露营" in text or "户外" in text for text in texts))
+
+    def test_camp_categories_do_not_generate_watermark_variants(self):
+        video_wms = processor.get_video_output_watermarks("露营视频")
+        image_wms = processor.get_image_output_watermarks("露营图片")
+        self.assertEqual([key for key, _ in video_wms], ["original", "no_watermark"])
+        self.assertEqual([key for key, _ in image_wms], ["original", "no_watermark"])
+        self.assertTrue(all("@chibakanna" not in wm.get("text", "") and "@招财猫" not in wm.get("text", "") for _, wm in video_wms + image_wms))
+
+    def test_poster_translation_generates_1080x1440_history_task(self):
+        src = os.path.join(self.tmp, "poster_source.jpg")
+        Image.new("RGB", (800, 1000), (230, 220, 200)).save(src)
+        out = os.path.join(self.tmp, "poster_out.jpg")
+        blocks = [{"text": "SALE", "box": [80, 100, 300, 180], "zh": "限时活动"}]
+        with patch.object(web, "run_tesseract_image_blocks", return_value=blocks), \
+             patch.object(web, "translate_poster_text_blocks", side_effect=lambda b: (b, "限时活动")):
+            result = web.generate_translated_poster(src, out, target_size=(1080, 1440))
+        self.assertTrue(os.path.exists(result["output_path"]))
+        with Image.open(out) as img:
+            self.assertEqual(img.size, (1080, 1440))
+        task_id = web.create_completed_poster_task(src, out, product_name="测试海报", translated_text="限时活动")
+        row = web.get_task_by_id(task_id)
+        self.assertEqual(row["status"], "已完成")
+        self.assertEqual(row["category"], "图片文字翻译海报")
+        self.assertIn("限时活动", row["copy_text"])
+
+    def test_notifications_api_unread_and_read(self):
+        task_id = web.create_task("线上图片", "图片", "url", "https://example.com/a.jpg", product_name="通知商品", tags=["#急"])
+        with web.db_connect() as conn:
+            task = dict(conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone())
+        web.create_notification(task, "成功", quantity=3)
+        data = web.api_notifications().body.decode("utf-8")
+        self.assertIn("通知商品", data)
+        self.assertIn('"unread":1', data)
+        web.api_notifications_read()
+        self.assertIn('"unread":0', web.api_notifications().body.decode("utf-8"))
+        self.assertNotIn("通知商品", web.api_notifications().body.decode("utf-8"))
 
     def test_real_tesseract_ocr(self):
         if not web.find_tesseract_executable():
