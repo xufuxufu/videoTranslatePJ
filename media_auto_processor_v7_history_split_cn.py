@@ -1487,11 +1487,13 @@ def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, pr
 
     base_crf = int(crf or DEFAULT_CRF)
     attempts = [
-        {"name": "high_quality", "preset": str(preset), "crf": base_crf, "max_short_side": 1080, "timeout": 520, "low_memory": False},
+        {"name": "high_quality", "preset": str(preset), "crf": base_crf, "max_short_side": 1080, "timeout": 360, "low_memory": False},
         {"name": "fallback_fast", "preset": "faster", "crf": base_crf + 3, "max_short_side": 1080, "timeout": 360, "low_memory": True},
         {"name": "fallback_720p", "preset": "veryfast", "crf": base_crf + 4, "max_short_side": 720, "timeout": 420, "low_memory": True},
     ]
     last_error = ""
+    used_attempt = None
+    quality_note = ""
     for attempt in attempts:
         if os.path.exists(output_video):
             try:
@@ -1509,6 +1511,7 @@ def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, pr
             elapsed = time.time() - start
             if proc.returncode == 0 and os.path.exists(output_video) and os.path.getsize(output_video) > 0:
                 logging.info("视频编码成功 name=%s elapsed=%.1fs output_size_mb=%.2f", attempt["name"], elapsed, os.path.getsize(output_video) / 1024 / 1024)
+                used_attempt = attempt
                 break
             last_error = ((proc.stderr or "")[-2000:] or (proc.stdout or "")[-2000:] or f"returncode={proc.returncode}")
             logging.warning("视频编码失败 name=%s elapsed=%.1fs error=%s", attempt["name"], elapsed, last_error)
@@ -1516,6 +1519,8 @@ def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, pr
             elapsed = time.time() - start
             last_error = f"timeout after {elapsed:.1f}s"
             logging.warning("视频编码接近/达到超时，自动fallback。name=%s elapsed=%.1fs preset=%s crf=%s", attempt["name"], elapsed, attempt["preset"], attempt["crf"])
+            if attempt["name"] == "high_quality":
+                quality_note = "高质量处理超过6分钟，已自动降级处理。"
         except Exception as exc:
             elapsed = time.time() - start
             last_error = str(exc)
@@ -1525,6 +1530,14 @@ def process_video(input_video, output_video, watermark_text, crf=DEFAULT_CRF, pr
 
     if not os.path.exists(output_video) or os.path.getsize(output_video) == 0:
         raise RuntimeError("视频生成后文件不存在或为空")
+    out_w, out_h = get_video_resolution(output_video)
+    degraded = bool(used_attempt and used_attempt.get("name") != "high_quality")
+    return {
+        "original_resolution": f"{in_w}x{in_h}" if in_w and in_h else "",
+        "final_resolution": f"{out_w}x{out_h}" if out_w and out_h else "",
+        "quality_status": "degraded" if degraded else "normal",
+        "quality_note": quality_note or ("已降级处理" if degraded else "未降级"),
+    }
 
 
 # ============================================================
@@ -2627,6 +2640,7 @@ def process_video_row(ws, row, header_map, seq_counter, url=None, local_path="",
     set_cell(ws, row, header_map, "原视频编码", original_info["codec"])
 
     final_infos = {}
+    quality_results = []
     selected_video_wms = get_video_output_watermarks(big_category)
     for key, wm in selected_video_wms:
         sub_folder = wm["video_folder"]
@@ -2649,7 +2663,9 @@ def process_video_row(ws, row, header_map, seq_counter, url=None, local_path="",
             suffix = f"{wm['video_suffix']}_{ratio_label}"
             out_name = build_output_filename(product_name, suffix, task_id, ".mp4", seq_value)
             out_path = os.path.join(ratio_dir, out_name)
-            process_video(original_video_path, out_path, wm["text"], crf=crf, preset=preset, ratio_label=ratio_label)
+            quality_result = process_video(original_video_path, out_path, wm["text"], crf=crf, preset=preset, ratio_label=ratio_label)
+            if quality_result:
+                quality_results.append(quality_result)
 
             info = ffprobe_info(out_path)
             variant_key = f"{key}_{ratio_label}"
@@ -2720,8 +2736,14 @@ def process_video_row(ws, row, header_map, seq_counter, url=None, local_path="",
     set_cell(ws, row, header_map, "成品视频编码", base_final["codec"])
     set_cell(ws, row, header_map, "crf", crf)
     set_cell(ws, row, header_map, "preset", preset)
+    degraded = any(str(x.get("quality_status") or "") == "degraded" for x in quality_results)
+    quality_note = "；".join(x.get("quality_note") for x in quality_results if x.get("quality_note"))
+    set_cell(ws, row, header_map, "quality_status", "degraded" if degraded else "normal")
+    set_cell(ws, row, header_map, "quality_note", quality_note or ("已降级处理" if degraded else "未降级"))
+    set_cell(ws, row, header_map, "清晰度状态", "已降级" if degraded else "未降级")
+    set_cell(ws, row, header_map, "清晰度说明", quality_note or ("已降级处理" if degraded else "未降级"))
     set_cell(ws, row, header_map, "最后处理时间", now_str())
-    set_cell(ws, row, header_map, "处理状态", "已完成")
+    set_cell(ws, row, header_map, "处理状态", "已降级完成" if degraded else "已完成")
     set_cell(ws, row, header_map, "是否重新处理", "")
     if local_path:
         archived_path = archive_uploaded_source_if_needed(local_path, "video")
@@ -2810,7 +2832,7 @@ def process_image_row(ws, row, header_map, seq_counter, source=None, from_watch_
                     wm["text"],
                     remove_existing_wm=remove_existing_wm,
                     variant="原图比例" if ratio_label == "原图比例" else "1比1完整入框",
-                    selfie_fixed_watermark=(big_category == "自拍图"),
+                    selfie_fixed_watermark=(big_category in ["自拍图", "线上图"]),
                     selfie_original_ratio_resize=(big_category == "自拍图" and ratio_label == "原图比例"),
                     max_output_bytes=SELFIE_PROCESSED_MAX_BYTES if big_category == "自拍图" else None,
                 )
@@ -3402,6 +3424,7 @@ def get_required_headers():
         '成品视频路径（chibakanna_9比16）', '成品视频路径（chibakanna_3比4）', '成品视频路径（招财猫_9比16）', '成品视频路径（招财猫_3比4）', '成品视频路径（无水印_9比16）', '成品视频路径（无水印_3比4）',
         "成品视频大小（原视频）", "成品视频大小（chibakanna）", "成品视频大小（招财猫）", "成品视频大小（无水印）",
         "成品视频尺寸", "成品视频时长", "成品视频fps", "成品视频编码",
+        "quality_status", "quality_note", "清晰度状态", "清晰度说明",
 
         "原图片大小", "原图片尺寸", "原图片格式", "原图片路径",
         "成品图片路径（原图）", "成品图片路径（chibakanna）", "成品图片路径（招财猫）", "成品图片路径（无水印）",

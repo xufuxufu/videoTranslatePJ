@@ -179,3 +179,18 @@
 - 自拍图：保留原图比例版本；1:1 处理版改为模糊背景完整入框，不再中心裁切人物或商品。
 - 线上图片：新增 gallery/carousel、OpenGraph、JSON-LD、页面商品图列表提取与 URL 去重；多图页面提交时展开为多个图片任务。
 - 兼容性：未修改 SQLite DB 结构、Excel 字段、历史搜索、批量下载或 iPhone 快捷指令逻辑。
+# 2026-07-03
+
+- 新增 `PROJECT_SPEC_LOCK.md`，冻结线上图片、Instagram、固定水印、多文件命名、copy_text、DB-only、音频文字与启动端口验收标准。
+- `AGENT.md` 增加改修前必须先读 `PROJECT_SPEC_LOCK.md` 的规则。
+- 修复线上图片 IG carousel 展开后的任务名编号格式为 `商品名_02_04`。
+- 修复线上图片水印走固定位置，不再使用随机 smart watermark；露营/户外无水印规则不变。
+- 增加回归测试覆盖 mixed media carousel、`img_index` 不限单项、固定水印、DB-only、cookie 文件优先和 dev restart bat。
+
+# 2026-07-02
+
+- 切换运行流程为 SQLite DB-only：网页新增任务、队列处理、历史、搜索、OCR、音频文字、图片/视频结果都直接写 DB，不再通过 Excel 桥接。
+- 停用运行路径中的 Excel 模板创建、读取、写入、自动恢复、备份、轮询和历史导入；旧函数保留为 no-op，并统一记录 `Excel module disabled (DB only mode)`。
+- 新增 `backup_excel_disabled_20260702.py`，保存停用前 Excel/openpyxl 相关实现快照，便于后续恢复参考。
+- 网页 worker 改为内存 worksheet 适配器直接调用核心图片/视频处理逻辑，处理结果从内存行直接回填 SQLite。
+- 测试改为覆盖 DB-only 模式：旧 Excel API 不触碰 xlsx、运行模块不导入 openpyxl、网页 worker 不依赖历史 Excel。

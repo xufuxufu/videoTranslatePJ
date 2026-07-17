@@ -7,7 +7,7 @@
 .instagram.com	TRUE	/	TRUE	1811814628	ig_nrcb	1
 .instagram.com	TRUE	/	TRUE	1814838629	ps_l	1
 .instagram.com	TRUE	/	TRUE	1814838629	ps_n	1
-.instagram.com	TRUE	/	TRUE	1817519182	csrftoken	Q2o4vcpwwxMh9K3QeAJ620MOvajUkcbw
-.instagram.com	TRUE	/	TRUE	1790735182	ds_user_id	35461423495
+.instagram.com	TRUE	/	TRUE	1818454737	csrftoken	Q2o4vcpwwxMh9K3QeAJ620MOvajUkcbw
+.instagram.com	TRUE	/	TRUE	1791670737	ds_user_id	35461423495
 .instagram.com	TRUE	/	TRUE	1813678096	sessionid	35461423495%3AkNTCAR4oaov5M2%3A11%3AAYgUEE7AGa4b1iPF1c2TiaCSvgm4EMYAEiWhHKeKJ7k
-.instagram.com	TRUE	/	TRUE	0	rur	"VLL\05435461423495\0541814495182:01ff8928de0b287aed042e497f3b8d5c65040bc46f1e40d9e3c300c3dfecf27f35a7bacf"
+.instagram.com	TRUE	/	TRUE	0	rur	"HIL\05435461423495\0541815430737:01ff2fdbcf44c5f20aa81d34fcd86a26e3714f5e29dcf633b5c0a0aa1f01db755784447f"

@@ -31,6 +31,7 @@ import subprocess
 import threading
 import hashlib
 import secrets
+import importlib.util
 import requests
 import tempfile
 import logging
@@ -86,6 +87,55 @@ def basename_of_path(value):
         return os.path.basename(physical_path(value))
     except Exception:
         return os.path.basename(str(value or ''))
+
+def _media_type_for_path(path):
+    ext = os.path.splitext(str(path or "").lower())[1]
+    if ext in [".jpg", ".jpeg"]:
+        return "image/jpeg"
+    if ext == ".png":
+        return "image/png"
+    if ext == ".webp":
+        return "image/webp"
+    if ext == ".mp4":
+        return "video/mp4"
+    if ext in [".mov", ".m4v"]:
+        return "video/quicktime"
+    if ext == ".txt":
+        return "text/plain; charset=utf-8"
+    if ext == ".zip":
+        return "application/zip"
+    return None
+
+def _download_ascii_filename(path, default="download"):
+    base = safe_filename(os.path.basename(str(path or "")), default)
+    ascii_name = base.encode("ascii", "ignore").decode("ascii").strip(" ._")
+    root, ext = os.path.splitext(base)
+    if not ascii_name:
+        ascii_name = default + ext
+    elif "." not in ascii_name and ext:
+        ascii_name += ext
+    return ascii_name
+
+def compatible_file_response(path, inline=False, filename=None, media_type=None):
+    filename = filename or os.path.basename(path)
+    disposition = "inline" if inline else "attachment"
+    ascii_name = _download_ascii_filename(filename, "media")
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(os.path.getsize(path)),
+        "Content-Disposition": (
+            f'{disposition}; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(filename, safe='')}"
+        ),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, max-age=3600",
+    }
+    return FileResponse(
+        path,
+        media_type=media_type or _media_type_for_path(path),
+        filename=filename,
+        headers=headers,
+    )
 
 # ===== end relative path helper v2 =====
 
@@ -183,7 +233,34 @@ _image_worker_running = 0
 _video_worker_running = 0
 image_queue = []
 video_queue = []
+_background_worker_lock = threading.Lock()
+_background_worker_running = 0
+BACKGROUND_WORKER_CONCURRENCY = 1
 _last_run = {"status": "空闲", "time": "", "message": ""}
+
+TASK_STATE_LABELS = {
+    "pending": "待处理",
+    "running": "处理中",
+    "done": "已完成",
+    "failed": "失败",
+    "done_degraded": "已降级完成",
+}
+
+STATUS_TO_STATE = {
+    "等待中": "pending",
+    "处理中": "running",
+    "已完成": "done",
+    "失败": "failed",
+    "已降级完成": "done_degraded",
+}
+
+STATE_TO_STATUS = {
+    "pending": "等待中",
+    "running": "处理中",
+    "done": "已完成",
+    "failed": "失败",
+    "done_degraded": "已降级完成",
+}
 
 TASK_HEADERS = [
     "日期", "任务分类", "图片/视频分量", "原视频链接", "图片链接", "本地图片路径",
@@ -300,6 +377,21 @@ def render_tag_picker(selected=None, name="tags", compact=False):
         items.append(f'<label><input type="checkbox" name="{h(name)}" value="{h(tag)}"{checked}> <span>{h(tag)}</span></label>')
     return f'<div class="{cls}">' + "".join(items) + "</div>"
 
+def render_sale_fields():
+    return """
+    <div class="sale-fields">
+      <label>发售状态</label>
+      <div class="tag-picker">
+        <label><input type="radio" name="sale_status" value="released" checked onchange="syncSaleFields(this.form)"> <span>已发售</span></label>
+        <label><input type="radio" name="sale_status" value="pre_sale" onchange="syncSaleFields(this.form)"> <span>待发售</span></label>
+      </div>
+      <div class="release-date-row">
+        <label>预计发售日期</label>
+        <input type="date" name="release_date">
+      </div>
+    </div>
+    """
+
 def render_task_tags(task):
     tags = tags_from_db(task.get("tags") if isinstance(task, dict) else "")
     if not tags:
@@ -406,26 +498,110 @@ def copy_template_group(category="", product="", source_text=""):
     combined = f"{category} {product} {source_text}".lower()
     if any(x in combined for x in ["露营", "户外", "camp", "outdoor"]):
         return "camp", COPY_TEMPLATES_CAMP, "户外也太会了吧"
-    if any(x in combined for x in ["三丽鸥", "sanrio", "hello kitty", "kitty", "库洛米", "美乐蒂", "可爱", "萌", "挂件", "盲盒", "扭蛋"]):
+    if any(x in combined for x in ["美妆", "护肤", "香氛", "护手霜", "面膜", "口红", "个护", "cosme", "beauty"]):
+        return "beauty", COPY_TEMPLATES_PRODUCT, f"{product or '这个护理好物'}值得看看"
+    if any(x in combined for x in ["三丽鸥", "sanrio", "hello kitty", "kitty", "库洛米", "美乐蒂"]):
+        return "sanrio", COPY_TEMPLATES_CUTE, f"{product or '这个角色小物'}很适合收藏"
+    if any(x in combined for x in ["可爱", "萌", "挂件", "盲盒", "扭蛋", "杂货", "小物"]):
         return "cute", COPY_TEMPLATES_CUTE, f"{product or '这个小物'}也太可爱了吧"
     return "product", COPY_TEMPLATES_PRODUCT, f"{product or '这个好物'}值得看看"
 
+COPY_TEXT_PARTS = {
+    "product": {
+        "titles": ["{product}日常用刚刚好", "{product}这个细节挺稳", "实用派可以看看{product}", "{product}属于耐看型"],
+        "bodies": COPY_TEMPLATES_PRODUCT,
+        "tags": ["#实用好物", "#日系好物", "#生活好物", "#小红书好物", "#日本新品", "#自用分享"],
+    },
+    "camp": {
+        "titles": ["{product}放进露营清单", "{product}户外感在线", "周末出门想带上{product}", "{product}让营地更顺手"],
+        "bodies": COPY_TEMPLATES_CAMP,
+        "tags": ["#露营好物", "#户外装备", "#露营生活", "#实用好物", "#周末露营", "#户外日常"],
+    },
+    "cute": {
+        "titles": ["{product}这个小物有点心动", "{product}治愈感在线", "今天的宝藏杂货是{product}", "{product}适合日常收藏"],
+        "bodies": COPY_TEMPLATES_CUTE,
+        "tags": ["#日系杂货", "#可爱好物", "#治愈系", "#少女心", "#日本新品", "#收藏分享"],
+    },
+    "beauty": {
+        "titles": ["{product}随身护理很方便", "{product}精致感在线", "日常护理可以看看{product}", "{product}适合放进包里"],
+        "bodies": [
+            "{product}属于日常会用得上的护理小物，包装干净，随身带也不占地方。",
+            "这款{product}的使用场景很明确，通勤、旅行、办公室都能派上用场。",
+            "{product}给人的感觉比较清爽，不是夸张路线，适合想要精致一点的日常。",
+            "如果最近在补个护小物，{product}可以看看，细节和实用度都比较稳。",
+        ],
+        "tags": ["#美妆个护", "#护肤好物", "#随身好物", "#精致生活", "#日本好物", "#日常护理"],
+    },
+    "sanrio": {
+        "titles": ["{product}角色粉可以看看", "{product}收藏感很足", "{product}这次细节挺可", "{product}摆着也很治愈"],
+        "bodies": [
+            "{product}比较适合角色粉收藏，造型有记忆点，日常拍照也自然。",
+            "这次{product}的配色和细节都挺完整，不只是单纯卖角色名。",
+            "喜欢三丽鸥/角色小物的话，{product}可以留意，摆桌面或挂包都合适。",
+            "{product}属于看久了也不腻的角色周边，小小一个就有存在感。",
+        ],
+        "tags": ["#三丽鸥", "#角色周边", "#日本新品", "#收藏分享", "#治愈系", "#可爱好物"],
+    },
+}
+
+def frequent_copy_texts(limit=20):
+    try:
+        init_db()
+        with db_connect() as conn:
+            rows = conn.execute("""
+                SELECT copy_text, COUNT(*) c FROM tasks
+                WHERE COALESCE(copy_text,'')<>''
+                GROUP BY copy_text
+                ORDER BY c DESC, MAX(id) DESC
+                LIMIT ?
+            """, (int(limit),)).fetchall()
+        return {str(r["copy_text"] or "") for r in rows if int(r["c"] or 0) >= 1}
+    except Exception as exc:
+        logging.warning("读取高频 copy_text 失败：%s", exc)
+        return set()
+
+def generate_copy_text(task, product="", source_text="", previous_index=None):
+    product = str(product or "这个好物").strip()
+    group, _templates, _default_title = copy_template_group(task.get("category") if isinstance(task, dict) else "", product, source_text)
+    parts = COPY_TEXT_PARTS.get(group) or COPY_TEXT_PARTS["product"]
+    frequent = frequent_copy_texts()
+    seed_base = f"{group}|{product}|{source_text}|{previous_index}|{time.time_ns()}"
+    for attempt in range(12):
+        seed = int(hashlib.md5(f"{seed_base}|{attempt}".encode("utf-8")).hexdigest()[:10], 16)
+        title = parts["titles"][seed % len(parts["titles"])].format(product=product)
+        body = parts["bodies"][(seed // 7) % len(parts["bodies"])].format(product=product)
+        tags_pool = list(parts["tags"]) + smart_copy_tags(product, source_text).split()
+        tags = []
+        start = (seed // 13) % max(1, len(tags_pool))
+        for tag in tags_pool[start:] + tags_pool[:start]:
+            if tag.startswith("#") and tag not in tags:
+                tags.append(tag)
+            if len(tags) >= 5:
+                break
+        text = to_simplified_cn(f"标题：\n{title}\n\n正文：\n{body}\n\n话题：\n{' '.join(tags)}")
+        index = seed % 100000
+        if text not in frequent and (previous_index is None or index != int(previous_index)):
+            return limit_copy_text_tags(text), index
+    return limit_copy_text_tags(text), index
+
 
 def build_local_copy_text(product, source_text="", previous_index=None, category=""):
-    product = str(product or "这个小可爱").strip()
-    group, templates, default_title = copy_template_group(category, product, source_text)
-    count = len(templates)
-    seed = int(hashlib.md5(f"{group}|{product}|{source_text}|{time.time_ns()}".encode("utf-8")).hexdigest()[:8], 16)
-    index = seed % count
-    if previous_index is not None and count > 1 and index == int(previous_index):
-        index = (index + 1) % count
-    title = default_title
-    if group == "camp":
-        title = f"{product}，露营氛围感拉满"
-    body = templates[index].format(product=product)
-    tags = smart_copy_tags(product, source_text)
-    text = f"标题：\n{title}\n\n正文：\n{body}\n\n话题：\n{tags}"
-    return to_simplified_cn(text), index
+    return generate_copy_text({"category": category}, product=product, source_text=source_text, previous_index=previous_index)
+
+def limit_copy_text_tags(text, max_tags=5):
+    text = to_simplified_cn(text)
+    if "话题：" not in text:
+        return text
+    head, tail = text.rsplit("话题：", 1)
+    tags = []
+    for token in re.split(r"\s+", tail.strip()):
+        if token.startswith("#") and token not in tags:
+            tags.append(token)
+        if len(tags) >= max_tags:
+            break
+    if not tags:
+        return text
+    return head.rstrip() + "\n\n话题：\n" + " ".join(tags)
 
 
 def ai_generate_copy_text(task, product, source_text=""):
@@ -1530,7 +1706,7 @@ def expand_instagram_image_items(items, category: str):
                     )
                     out.append({
                         "url": image_url,
-                        "title": f"{base_title} {i:02d}_{total:02d}",
+                        "title": f"{base_title}_{i:02d}_{total:02d}",
                         "source_url": item.get("source_url") or base_url,
                         "media_kind": media_kind,
                     })
@@ -1623,13 +1799,20 @@ def get_waiting_image_tasks(limit=IMAGE_BATCH_LIMIT):
     """一次取多个等待中的图片任务。视频不合并，避免 FFmpeg 多开。"""
     with db_connect() as conn:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE status='等待中' AND media_kind='图片' ORDER BY id ASC LIMIT ?",
+            "SELECT * FROM tasks WHERE (task_state='pending' OR status='等待中') AND media_kind='图片' ORDER BY id ASC LIMIT ?",
             (int(limit),)
         ).fetchall()
         return [dict(r) for r in rows]
 
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
 def db_connect():
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = sqlite3.connect(DB_PATH, timeout=30, factory=ClosingConnection)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1645,16 +1828,20 @@ def init_db():
             batch_id TEXT,
             category TEXT,
             media_kind TEXT,
+            media_type TEXT,
             source_type TEXT,
             source TEXT,
             source_url TEXT,
             product_name_input TEXT,
             product_name_detected TEXT,
             status TEXT,
+            task_state TEXT,
             error TEXT,
             created_at TEXT,
             started_at TEXT,
             finished_at TEXT,
+            queued_at TEXT,
+            error_short TEXT,
             crf TEXT,
             preset TEXT,
             note TEXT,
@@ -1664,6 +1851,9 @@ def init_db():
             output_json TEXT,
             thumbnail_path TEXT,
             tags TEXT,
+            sale_status TEXT,
+            release_date TEXT,
+            history_group_date TEXT,
             copy_text TEXT,
             copy_text_updated_at TEXT,
             copy_template_index INTEGER,
@@ -1674,7 +1864,12 @@ def init_db():
             audio_text_error TEXT,
             audio_text_updated_at TEXT,
             audio_text_source TEXT,
-            audio_text_is_music_only INTEGER DEFAULT 0
+            audio_text_is_music_only INTEGER DEFAULT 0,
+            audio_asr_backend TEXT,
+            original_resolution TEXT,
+            final_resolution TEXT,
+            quality_status TEXT,
+            quality_note TEXT
         )
         """)
 
@@ -1686,16 +1881,20 @@ def init_db():
             "batch_id": "TEXT",
             "category": "TEXT",
             "media_kind": "TEXT",
+            "media_type": "TEXT",
             "source_type": "TEXT",
             "source": "TEXT",
             "source_url": "TEXT",
             "product_name_input": "TEXT",
             "product_name_detected": "TEXT",
             "status": "TEXT",
+            "task_state": "TEXT",
             "error": "TEXT",
             "created_at": "TEXT",
             "started_at": "TEXT",
             "finished_at": "TEXT",
+            "queued_at": "TEXT",
+            "error_short": "TEXT",
             "crf": "TEXT",
             "preset": "TEXT",
             "note": "TEXT",
@@ -1705,6 +1904,9 @@ def init_db():
             "output_json": "TEXT",
             "thumbnail_path": "TEXT",
             "tags": "TEXT",
+            "sale_status": "TEXT",
+            "release_date": "TEXT",
+            "history_group_date": "TEXT",
             "copy_text": "TEXT",
             "copy_text_updated_at": "TEXT",
             "copy_template_index": "INTEGER",
@@ -1716,6 +1918,11 @@ def init_db():
             "audio_text_updated_at": "TEXT",
             "audio_text_source": "TEXT",
             "audio_text_is_music_only": "INTEGER DEFAULT 0",
+            "audio_asr_backend": "TEXT",
+            "original_resolution": "TEXT",
+            "final_resolution": "TEXT",
+            "quality_status": "TEXT",
+            "quality_note": "TEXT",
         }
         for col, typ in missing_cols.items():
             if col not in cols:
@@ -1725,7 +1932,13 @@ def init_db():
                     pass
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_task_state ON tasks(task_state)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_media_type ON tasks(media_type)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_media_kind ON tasks(media_kind)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_history_group_date ON tasks(history_group_date)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_sale_status ON tasks(sale_status)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_batch_id ON tasks(batch_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_product ON tasks(product_name_detected, product_name_input)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_import_key ON tasks(import_key)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_tags ON tasks(tags)")
@@ -1792,21 +2005,119 @@ def init_db():
         receipt_cols = {r["name"] for r in conn.execute("PRAGMA table_info(receipts)").fetchall()}
         if "preprocessed_image_path" not in receipt_cols:
             conn.execute("ALTER TABLE receipts ADD COLUMN preprocessed_image_path TEXT")
+        conn.execute("UPDATE tasks SET media_type=media_kind WHERE COALESCE(media_type,'')='' AND COALESCE(media_kind,'')<>''")
+        conn.execute("UPDATE tasks SET task_state='pending' WHERE COALESCE(task_state,'')='' AND status='等待中'")
+        conn.execute("UPDATE tasks SET task_state='running' WHERE COALESCE(task_state,'')='' AND status='处理中'")
+        conn.execute("UPDATE tasks SET task_state='done' WHERE COALESCE(task_state,'')='' AND status='已完成'")
+        conn.execute("UPDATE tasks SET task_state='failed' WHERE COALESCE(task_state,'')='' AND status='失败'")
+        conn.execute("UPDATE tasks SET task_state='done_degraded' WHERE COALESCE(task_state,'')='' AND status='已降级完成'")
         conn.commit()
 
-def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None, source_url="", tags=None):
+def normalize_sale_status(value):
+    if hasattr(value, "default"):
+        value = value.default
+    return "pre_sale" if str(value or "").strip() == "pre_sale" else "released"
+
+def normalize_release_date(value):
+    if hasattr(value, "default"):
+        value = value.default
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", value):
+        raise ValueError("预计发售日期格式必须是 YYYY-MM-DD")
+    datetime.strptime(value, "%Y-%m-%d")
+    return value
+
+def task_sale_status(task):
+    return normalize_sale_status(task.get("sale_status") if isinstance(task, dict) else "")
+
+def task_history_group_date(task):
+    if not isinstance(task, dict):
+        return datetime.now().strftime("%Y-%m-%d")
+    sale_status = task_sale_status(task)
+    release_date = str(task.get("release_date") or "").strip()
+    if sale_status == "pre_sale" and release_date:
+        return release_date
+    group_date = str(task.get("history_group_date") or "").strip()
+    if group_date:
+        return group_date[:10]
+    for key in ["finished_at", "created_at"]:
+        value = str(task.get(key) or "").strip()
+        if len(value) >= 10:
+            return value[:10]
+    return datetime.now().strftime("%Y-%m-%d")
+
+def build_history_group_date(sale_status, release_date, created_at):
+    sale_status = normalize_sale_status(sale_status)
+    release_date = normalize_release_date(release_date)
+    if sale_status == "pre_sale":
+        if not release_date:
+            raise ValueError("待发售必须填写预计发售日期")
+        return release_date
+    return str(created_at or now_str())[:10]
+
+def validate_sale_form(sale_status, release_date):
+    sale_status = normalize_sale_status(sale_status)
+    release_date = normalize_release_date(release_date)
+    if sale_status == "pre_sale" and not release_date:
+        raise ValueError("待发售必须填写预计发售日期")
+    return sale_status, release_date
+
+def normalize_task_state(value, fallback_status=""):
+    state = str(value or "").strip()
+    if state in TASK_STATE_LABELS:
+        return state
+    return STATUS_TO_STATE.get(str(fallback_status or "").strip(), "pending")
+
+def task_state(task):
+    if not isinstance(task, dict):
+        return "pending"
+    return normalize_task_state(task.get("task_state"), task.get("status"))
+
+def task_state_label(task):
+    return TASK_STATE_LABELS.get(task_state(task), str(task.get("status") or "待处理") if isinstance(task, dict) else "待处理")
+
+def task_error_short(text, limit=180):
+    value = str(text or "").strip()
+    if not value:
+        return ""
+    value = re.sub(r"\s+", " ", value)
+    return value[:limit]
+
+def set_task_state(task_id, state, error="", **extra):
+    state = normalize_task_state(state)
+    status = STATE_TO_STATUS.get(state, "等待中")
+    payload = dict(extra)
+    payload["task_state"] = state
+    payload["status"] = status
+    if error is not None:
+        payload["error"] = str(error or "")
+        payload["error_short"] = task_error_short(error)
+    logging.info(
+        "task_state_change task_id=%s state=%s status=%s started_at=%s finished_at=%s error=%s",
+        task_id, state, status, payload.get("started_at", ""), payload.get("finished_at", ""), task_error_short(error),
+    )
+    update_task(task_id, **payload)
+
+def create_task(category, media_kind, source_type, source, product_name="", crf="", preset="", note="", batch_id=None, source_url="", tags=None, sale_status="released", release_date=""):
     init_db()
     batch_id = batch_id or uuid.uuid4().hex[:10]
     category = normalize_category(category, media_kind, source)
+    created_at = now_str()
+    sale_status, release_date = validate_sale_form(sale_status, release_date)
+    history_group_date = build_history_group_date(sale_status, release_date, created_at)
     with db_connect() as conn:
         cur = conn.execute("""
         INSERT INTO tasks
-        (batch_id, category, media_kind, source_type, source, source_url, product_name_input, product_name_detected,
-         status, error, created_at, started_at, finished_at, crf, preset, note, history_seq, history_task_id, import_key, output_json, thumbnail_path, tags)
-        VALUES (?, ?, ?, ?, ?, ?, ?, '', '等待中', '', ?, '', '', ?, ?, ?, '', '', NULL, '{}', '', ?)
-        """, (batch_id, category, media_kind, source_type, source, source_url or (source if is_url(source) else ""), product_name, now_str(), crf, preset, note, tags_to_db(tags)))
+        (batch_id, category, media_kind, media_type, source_type, source, source_url, product_name_input, product_name_detected,
+         status, task_state, error, created_at, started_at, finished_at, queued_at, error_short, crf, preset, note, history_seq, history_task_id, import_key, output_json, thumbnail_path, tags,
+         sale_status, release_date, history_group_date)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '等待中', 'pending', '', ?, '', '', ?, '', ?, ?, ?, '', '', NULL, '{}', '', ?, ?, ?, ?)
+        """, (batch_id, category, media_kind, media_kind, source_type, source, source_url or (source if is_url(source) else ""), product_name, created_at, created_at, crf, preset, note, tags_to_db(tags), sale_status, release_date, history_group_date))
         conn.commit()
         task_id = cur.lastrowid
+    logging.info("task_created task_id=%s state=pending status=等待中 queued_at=%s category=%s media_kind=%s", task_id, created_at, category, media_kind)
     try:
         (image_queue if media_kind == "图片" else video_queue).append(task_id)
     except Exception:
@@ -2096,10 +2407,21 @@ def cleanup_old_trash(days=7):
 def get_next_waiting_task(media_kind=None):
     with db_connect() as conn:
         if media_kind:
-            row = conn.execute("SELECT * FROM tasks WHERE status='等待中' AND media_kind=? ORDER BY id ASC LIMIT 1", (media_kind,)).fetchone()
+            row = conn.execute("SELECT * FROM tasks WHERE (task_state='pending' OR status='等待中') AND media_kind=? ORDER BY id ASC LIMIT 1", (media_kind,)).fetchone()
         else:
-            row = conn.execute("SELECT * FROM tasks WHERE status='等待中' ORDER BY id ASC LIMIT 1").fetchone()
+            row = conn.execute("SELECT * FROM tasks WHERE (task_state='pending' OR status='等待中') ORDER BY id ASC LIMIT 1").fetchone()
         return dict(row) if row else None
+
+TASK_LIST_COLUMNS = """
+id, batch_id, category, media_kind, media_type, source_type, source, source_url,
+product_name_input, product_name_detected, status, task_state, error, error_short,
+created_at, started_at, finished_at, queued_at, crf, preset, note, history_seq,
+history_task_id, import_key, output_json, thumbnail_path, tags, sale_status,
+release_date, history_group_date, copy_text_updated_at, copy_template_index,
+audio_text_lang, audio_text_status, audio_text_error, audio_text_updated_at,
+audio_text_source, audio_text_is_music_only, audio_asr_backend,
+original_resolution, final_resolution, quality_status, quality_note
+""".strip()
 
 def _append_tag_filter(where, args, selected_tags):
     tags = normalize_tags(selected_tags)
@@ -2116,7 +2438,7 @@ def query_tasks(q="", status="", category="", limit=80, only_active=False, selec
     where = ["COALESCE(status,'')<>'已删除'"]
     args = []
     if only_active:
-        where.append("status IN ('等待中','处理中','失败')")
+        where.append("(task_state IN ('pending','running','failed','done_degraded') OR status IN ('等待中','处理中','失败','已降级完成'))")
     if q:
         like = f"%{q}%"
         where.append("(product_name_input LIKE ? OR product_name_detected LIKE ? OR source LIKE ? OR history_seq LIKE ? OR history_task_id LIKE ? OR note LIKE ?)")
@@ -2128,7 +2450,7 @@ def query_tasks(q="", status="", category="", limit=80, only_active=False, selec
         where.append("category=?")
         args.append(category)
     _append_tag_filter(where, args, selected_tags)
-    sql = "SELECT * FROM tasks"
+    sql = f"SELECT {TASK_LIST_COLUMNS} FROM tasks"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY id DESC LIMIT ?"
@@ -2139,9 +2461,38 @@ def query_tasks(q="", status="", category="", limit=80, only_active=False, selec
 def task_counts():
     init_db()
     with db_connect() as conn:
-        rows = conn.execute("SELECT status, COUNT(*) c FROM tasks GROUP BY status").fetchall()
-        d = {r["status"]: r["c"] for r in rows}
-    return {s: d.get(s, 0) for s in ["等待中", "处理中", "已完成", "失败"]}
+        rows = conn.execute("SELECT COALESCE(NULLIF(task_state,''), status) AS s, COUNT(*) c FROM tasks WHERE COALESCE(status,'')<>'已删除' GROUP BY s").fetchall()
+        d = {}
+        for r in rows:
+            state = normalize_task_state(r["s"], r["s"])
+            d[state] = d.get(state, 0) + int(r["c"] or 0)
+    return {
+        "等待中": d.get("pending", 0),
+        "处理中": d.get("running", 0),
+        "已完成": d.get("done", 0),
+        "失败": d.get("failed", 0),
+        "已降级完成": d.get("done_degraded", 0),
+    }
+
+def recover_incomplete_tasks():
+    init_db()
+    with db_connect() as conn:
+        rows = conn.execute("""
+            SELECT id FROM tasks
+            WHERE COALESCE(status,'')<>'已删除'
+              AND (task_state IN ('pending','running') OR status IN ('等待中','处理中'))
+        """).fetchall()
+        ids = [int(r["id"]) for r in rows]
+        conn.execute("""
+            UPDATE tasks
+            SET task_state='pending', status='等待中', started_at='', finished_at='', error_short=''
+            WHERE COALESCE(status,'')<>'已删除'
+              AND (task_state IN ('pending','running') OR status IN ('等待中','处理中'))
+        """)
+        conn.commit()
+    if ids:
+        logging.info("task_recover_pending task_ids=%s count=%s", ids, len(ids))
+    return ids
 
 # =========================
 # Excel桥接
@@ -2515,7 +2866,28 @@ def extract_audio_with_ffmpeg(video_path, audio_path):
     return True, ""
 
 
+ASR_UNAVAILABLE_MESSAGE = "未安装音频识别模块，请安装 faster-whisper 或 whisper。"
+ASR_INSTALL_HINT = "py -3.14 -m pip install faster-whisper"
+
+def detect_asr_backend():
+    try:
+        if importlib.util.find_spec("faster_whisper") is not None:
+            return "faster-whisper"
+    except Exception:
+        logging.exception("ASR backend detect failed: faster-whisper")
+    try:
+        if importlib.util.find_spec("whisper") is not None:
+            return "whisper"
+    except Exception:
+        logging.exception("ASR backend detect failed: whisper")
+    return "unavailable"
+
 def transcribe_audio_local(audio_path):
+    backend = detect_asr_backend()
+    if backend == "unavailable":
+        logging.error("ASR unavailable: faster-whisper and whisper are not installed. install_hint=%s", ASR_INSTALL_HINT)
+        raise RuntimeError(f"{ASR_UNAVAILABLE_MESSAGE} 安装提示：{ASR_INSTALL_HINT}")
+    faster_error = ""
     try:
         from faster_whisper import WhisperModel
         model_name = os.getenv("FASTER_WHISPER_MODEL", "small").strip() or "small"
@@ -2528,9 +2900,10 @@ def transcribe_audio_local(audio_path):
             kwargs["language"] = language
         segments, info = model.transcribe(audio_path, **kwargs)
         text = "\n".join(str(seg.text or "").strip() for seg in segments if str(seg.text or "").strip()).strip()
-        return {"text": text, "language": getattr(info, "language", "") or "", "source": f"faster-whisper:{model_name}"}
+        return {"text": text, "language": getattr(info, "language", "") or "", "source": f"faster-whisper:{model_name}", "backend": "faster-whisper"}
     except Exception as first_exc:
-        logging.info("faster-whisper 不可用或识别失败：%s", first_exc)
+        faster_error = str(first_exc)
+        logging.exception("faster-whisper 不可用或识别失败")
     try:
         import whisper
         model_name = os.getenv("WHISPER_MODEL", "small").strip() or "small"
@@ -2540,8 +2913,11 @@ def transcribe_audio_local(audio_path):
         if language in {"ja", "en", "ko"}:
             kwargs["language"] = language
         result = model.transcribe(audio_path, **kwargs)
-        return {"text": str(result.get("text") or "").strip(), "language": str(result.get("language") or "").strip(), "source": f"whisper:{model_name}"}
+        return {"text": str(result.get("text") or "").strip(), "language": str(result.get("language") or "").strip(), "source": f"whisper:{model_name}", "backend": "whisper"}
     except Exception as exc:
+        logging.exception("openai-whisper 不可用或识别失败")
+        if backend == "faster-whisper":
+            raise RuntimeError(f"本地 Whisper 不可用或识别失败：faster-whisper={faster_error}; whisper={exc}")
         raise RuntimeError(f"本地 Whisper 不可用或识别失败：{exc}")
 
 
@@ -2638,6 +3014,7 @@ def analyze_audio_text(original, lang=""):
 
 
 def mark_audio_text_no_body(task_id, status, error="", lang="", source=""):
+    backend = detect_asr_backend() if status == "error" and ASR_UNAVAILABLE_MESSAGE in str(error or "") else ""
     update_task(
         task_id,
         audio_text_original="",
@@ -2648,6 +3025,7 @@ def mark_audio_text_no_body(task_id, status, error="", lang="", source=""):
         audio_text_updated_at=now_str(),
         audio_text_source=source or "",
         audio_text_is_music_only=1 if status in {"music_only", "no_speech", "no_audio"} else 0,
+        audio_asr_backend=backend,
     )
 
 
@@ -2659,7 +3037,8 @@ def process_task_audio_text(task, outputs):
     if not video_path:
         mark_audio_text_no_body(task_id, "error", "没有找到可抽取音频的视频文件")
         return {"ok": False, "status": "error"}
-    update_task(task_id, audio_text_status="processing", audio_text_error="", audio_text_updated_at=now_str(), audio_text_source=video_path)
+    asr_backend = detect_asr_backend()
+    update_task(task_id, audio_text_status="processing", audio_text_error="", audio_text_updated_at=now_str(), audio_text_source=video_path, audio_asr_backend=asr_backend)
     try:
         with tempfile.TemporaryDirectory(prefix="media_audio_text_") as tmp:
             audio_path = os.path.join(tmp, f"task_{task_id}.wav")
@@ -2673,6 +3052,7 @@ def process_task_audio_text(task, outputs):
         lang = str(result.get("language") or "").strip()
         logging.info("音频文字 task_id=%s ASR语言=%s source=%s text_len=%s", task_id, lang or "unknown", result.get("source") or "", len(original))
         source = str(result.get("source") or "whisper").strip()
+        asr_backend = str(result.get("backend") or source.split(":", 1)[0] or asr_backend).strip()
         analysis = analyze_audio_text(original, lang)
         status = str(analysis.get("status") or "translated")
         if status in {"music_only", "no_speech"}:
@@ -2688,6 +3068,7 @@ def process_task_audio_text(task, outputs):
             audio_text_updated_at=now_str(),
             audio_text_source=source,
             audio_text_is_music_only=0,
+            audio_asr_backend=asr_backend,
         )
         return {"ok": True, "status": "translated"}
     except Exception as exc:
@@ -2699,6 +3080,7 @@ def process_task_audio_text(task, outputs):
             audio_text_updated_at=now_str(),
             audio_text_source=video_path,
             audio_text_is_music_only=0,
+            audio_asr_backend=detect_asr_backend(),
         )
         return {"ok": False, "status": "error", "error": str(exc)}
 
@@ -2966,31 +3348,12 @@ def _processor_headers():
     return headers
 
 
-def _maybe_expand_db_only_instagram_task(task):
-    """DB-only safety net for old/queued online-image Instagram /p/ tasks."""
-    if str(task.get("category") or "") != "线上图片":
-        return task
-    source = str(task.get("source") or "").strip()
-    if not is_instagram_post_url(source):
-        return task
-    normalized_url = normalize_instagram_url(source)
-    shortcode = _instagram_shortcode(normalized_url)
-    expanded = expand_instagram_image_items([{
-        "url": source,
-        "title": task.get("product_name_input") or "",
-        "source_url": normalized_url,
-    }], "线上图片")
-    media_items = [item for item in expanded if str(item.get("url") or "").strip() and item.get("url") != source]
-    image_count = sum(1 for item in media_items if (item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))) == "图片")
-    video_count = sum(1 for item in media_items if (item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))) == "视频")
-    logging.info(
-        "IG DB-only expand task_id=%s entry=online_image normalized_url=%s shortcode=%s carousel_count=%s image_count=%s video_count=%s",
-        task.get("id"), normalized_url, shortcode, len(media_items), image_count, video_count,
-    )
+def _apply_expanded_media_items_to_task(task, media_items, source_url, note_prefix):
     if not media_items:
         return task
     first = dict(media_items[0])
     queued = 0
+    batch_id = task.get("batch_id") or uuid.uuid4().hex[:10]
     for item in media_items[1:]:
         media_kind = item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))
         task_category = "线上视频" if media_kind == "视频" else "线上图片"
@@ -3002,36 +3365,63 @@ def _maybe_expand_db_only_instagram_task(task):
             product_name=item.get("title") or task.get("product_name_input") or "",
             crf=task.get("crf") or "",
             preset=task.get("preset") or "",
-            note=f"DB-only IG carousel 展开自任务 {task.get('id')}",
-            batch_id=task.get("batch_id") or uuid.uuid4().hex[:10],
-            source_url=normalized_url,
+            note=f"{note_prefix} 展开自任务 {task.get('id')}",
+            batch_id=batch_id,
+            source_url=source_url,
             tags=tags_from_db(task.get("tags") or ""),
+            sale_status=task.get("sale_status") or "released",
+            release_date=task.get("release_date") or "",
         )
         queued += 1
-        logging.info("IG DB-only expand item task_id=%s index=%s type=%s local_path= error=", task.get("id"), item.get("title"), media_kind)
+        logging.info("online_expand_item parent_task_id=%s index=%s type=%s url=%s", task.get("id"), item.get("title"), media_kind, item.get("url"))
     first_kind = first.get("media_kind") or guess_kind_from_url_or_file(first.get("url"))
     first_category = "线上视频" if first_kind == "视频" else "线上图片"
     update_task(
         task["id"],
         category=first_category,
         media_kind=first_kind,
+        media_type=first_kind,
         source=first["url"],
-        source_url=normalized_url,
+        source_url=source_url,
         product_name_input=first.get("title") or task.get("product_name_input") or "",
+        batch_id=batch_id,
     )
     task = dict(task)
     task.update({
         "category": first_category,
         "media_kind": first_kind,
+        "media_type": first_kind,
         "source": first["url"],
-        "source_url": normalized_url,
+        "source_url": source_url,
         "product_name_input": first.get("title") or task.get("product_name_input") or "",
+        "batch_id": batch_id,
     })
-    logging.info(
-        "IG DB-only expand complete task_id=%s entry=online_image normalized_url=%s shortcode=%s downloaded_count=%s failed_count=0 queued_extra=%s",
-        task.get("id"), normalized_url, shortcode, len(media_items), queued,
-    )
+    logging.info("online_expand_complete task_id=%s source_url=%s total=%s queued_extra=%s", task.get("id"), source_url, len(media_items), queued)
     return task
+
+def _maybe_expand_db_only_online_image_task(task):
+    """Expand online image page/carousel tasks inside the background worker."""
+    if str(task.get("category") or "") != "线上图片":
+        return task
+    source = str(task.get("source") or "").strip()
+    if not is_url(source):
+        return task
+    source_url = normalize_instagram_url(source) if is_instagram_post_url(source) else source
+    items = [{"url": source, "title": task.get("product_name_input") or "", "source_url": source_url}]
+    expanded = expand_instagram_image_items(items, "线上图片")
+    expanded = expand_online_page_image_items(expanded, "线上图片")
+    media_items = [item for item in expanded if str(item.get("url") or "").strip() and item.get("url") != source]
+    if not media_items and len(expanded) > 1:
+        media_items = [item for item in expanded if str(item.get("url") or "").strip()]
+    if len(media_items) <= 1 and (not media_items or media_items[0].get("url") == source):
+        return task
+    image_count = sum(1 for item in media_items if (item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))) == "图片")
+    video_count = sum(1 for item in media_items if (item.get("media_kind") or guess_kind_from_url_or_file(item.get("url"))) == "视频")
+    logging.info(
+        "online_expand task_id=%s entry=online_image source_url=%s media_count=%s image_count=%s video_count=%s",
+        task.get("id"), source_url, len(media_items), image_count, video_count,
+    )
+    return _apply_expanded_media_items_to_task(task, media_items, source_url, "DB-only online")
 
 
 def _task_to_processor_row(task):
@@ -3070,7 +3460,7 @@ def _row_to_history_dict(ws, header_map):
 
 def _run_processor_for_task_db_only(task):
     processor.setup_dirs()
-    task = _maybe_expand_db_only_instagram_task(dict(task))
+    task = _maybe_expand_db_only_online_image_task(dict(task))
     ws, header_map = _task_to_processor_row(task)
     seq_counter = int(task.get("id") or 1)
     processor.process_row(ws, 2, header_map, seq_counter)
@@ -3097,16 +3487,29 @@ def _run_processor_for_task_db_only(task):
         history_task_id=str(row.get("task_id") or ""),
         output_json=json.dumps(outputs, ensure_ascii=False),
         thumbnail_path=thumb_path,
+        original_resolution=str(row.get("原视频尺寸") or row.get("原图片尺寸") or ""),
+        final_resolution=str(row.get("成品视频尺寸") or row.get("成品图片尺寸") or ""),
+        quality_status=str(row.get("quality_status") or row.get("清晰度状态") or ""),
+        quality_note=str(row.get("quality_note") or row.get("清晰度说明") or ""),
     )
+    quality_state = str(update_payload.get("quality_status") or "").strip()
+    if status == "已完成" and quality_state == "degraded":
+        status = "已降级完成"
     if status == "已完成":
-        update_task(task["id"], status="已完成", error="", **update_payload)
+        set_task_state(task["id"], "done", error="", **update_payload)
         if str(task.get("media_kind") or "") == "视频":
             process_task_audio_text(task, outputs)
         done_task = dict(task)
         done_task["product_name_detected"] = product
         create_notification(done_task, "成功", quantity=1)
         return True
-    update_task(task["id"], status="失败", error=error_text or "处理失败", **update_payload)
+    if status == "已降级完成":
+        set_task_state(task["id"], "done_degraded", error=error_text, **update_payload)
+        done_task = dict(task)
+        done_task["product_name_detected"] = product
+        create_notification(done_task, "降级完成", quantity=1, error=error_text)
+        return True
+    set_task_state(task["id"], "failed", error=error_text or "处理失败", **update_payload)
     fail_task = dict(task)
     fail_task["product_name_detected"] = product
     create_notification(fail_task, "失败", quantity=1, error=error_text or "处理失败")
@@ -3115,7 +3518,7 @@ def _run_processor_for_task_db_only(task):
 
 def run_processor_for_task(task):
     logging.info(EXCEL_DISABLED_MESSAGE)
-    _run_processor_for_task_db_only(task)
+    return _run_processor_for_task_db_only(task)
 
 
 def run_processor_for_tasks_batch(tasks):
@@ -3131,7 +3534,7 @@ def run_processor_for_tasks_batch(tasks):
         except Exception as exc:
             logging.exception("DB-only 批量任务失败 task_id=%s", task.get("id"))
             error_text = friendly_processor_error(str(exc))
-            update_task(task["id"], status="失败", error=error_text, finished_at=now_str())
+            set_task_state(task["id"], "failed", error=error_text, finished_at=now_str())
             create_notification(task, "失败", quantity=1, error=error_text)
     return done
 
@@ -3214,11 +3617,63 @@ def _start_video_worker():
     threading.Thread(target=run, daemon=True, name="video_queue_worker").start()
     return True
 
+def _start_background_worker():
+    global _background_worker_running, _worker_running, _last_run
+    with _background_worker_lock:
+        if _background_worker_running >= BACKGROUND_WORKER_CONCURRENCY:
+            return False
+        _background_worker_running += 1
+        _worker_running = True
+
+    def run():
+        global _background_worker_running, _worker_running, _image_worker_running, _video_worker_running, _last_run
+        processed = 0
+        try:
+            while True:
+                task = get_next_waiting_task()
+                if not task:
+                    break
+                task_id = task["id"]
+                started = now_str()
+                if str(task.get("media_kind") or "") == "视频":
+                    _video_worker_running = 1
+                    _image_worker_running = 0
+                else:
+                    _image_worker_running = 1
+                    _video_worker_running = 0
+                set_task_state(task_id, "running", error="", started_at=started, finished_at="")
+                _last_run = {"status": "运行中", "time": started, "message": f"后台队列处理中 #{task_id}：{task.get('category')} {task.get('source')}"}
+                logging.info("task_start task_id=%s state=running started_at=%s", task_id, started)
+                try:
+                    run_processor_for_task(task)
+                    processed += 1
+                    finished_task = get_task_by_id(task_id) or {}
+                    logging.info(
+                        "task_finish task_id=%s state=%s started_at=%s finished_at=%s error=%s",
+                        task_id, task_state(finished_task), started, finished_task.get("finished_at") or now_str(), task_error_short(finished_task.get("error")),
+                    )
+                except Exception as exc:
+                    error_text = friendly_processor_error(str(exc))
+                    logging.exception("background_task_failed task_id=%s", task_id)
+                    set_task_state(task_id, "failed", error=error_text, finished_at=now_str())
+                    create_notification(task, "失败", quantity=1, error=error_text)
+                    _last_run = {"status": "失败", "time": now_str(), "message": f"任务 #{task_id} 失败：{error_text}"}
+        finally:
+            with _background_worker_lock:
+                _background_worker_running = max(0, _background_worker_running - 1)
+                _worker_running = _background_worker_running > 0
+                _image_worker_running = 0
+                _video_worker_running = 0
+            if not _worker_running:
+                _last_run = {"status": "完成", "time": now_str(), "message": f"后台队列处理完成。本轮 {processed} 个。"}
+
+    threading.Thread(target=run, daemon=True, name="background_task_worker").start()
+    return True
+
 def worker_loop():
-    image_started = _start_image_worker()
-    video_started = _start_video_worker()
-    if image_started or video_started:
-        return True, "图片/视频队列已启动。"
+    started = _start_background_worker()
+    if started:
+        return True, "后台队列已启动。"
     return False, "后台队列正在处理。"
 
 # =========================
@@ -3801,9 +4256,11 @@ def get_or_create_task_copy_text(task_id, regenerate=False):
     previous = task.get("copy_template_index")
     text = ai_generate_copy_text(task, product, source_text=source_text)
     if text:
+        text = limit_copy_text_tags(text)
         index = int(time.time_ns() % 100000)
     else:
-        text, index = build_local_copy_text(product, source_text=source_text, previous_index=previous, category=task.get("category") or "")
+        text, index = generate_copy_text(task, product=product, source_text=source_text, previous_index=previous)
+        text = limit_copy_text_tags(text)
     with db_connect() as conn:
         conn.execute(
             "UPDATE tasks SET copy_text=?, copy_text_updated_at=?, copy_template_index=? WHERE id=?",
@@ -3833,14 +4290,27 @@ def make_zip_for_tasks(task_ids: List[int], mode="all"):
         if mode == "copy": return "文案" in k
         return True
     added = 0
+    used_arcs = set()
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
         for task in tasks:
             product = task.get("product_name_detected") or task.get("product_name_input") or f"任务{task['id']}"
             folder = safe_filename(f"{task['id']}_{product}", f"任务{task['id']}")
             for k, p in get_output_paths_for_task(task).items():
                 if not include_key(k): continue
-                arc = os.path.join(folder, safe_filename(k, "文件") + "_" + os.path.basename(physical_path(p)))
-                z.write(physical_path(p), arcname=arc)
+                real_p = physical_path(p)
+                if not os.path.isfile(real_p):
+                    continue
+                arc_base = safe_filename(k, "文件") + "_" + os.path.basename(real_p)
+                arc = os.path.join(folder, arc_base)
+                if arc in used_arcs:
+                    stem, ext = os.path.splitext(arc_base)
+                    for i in range(2, 1000):
+                        candidate = os.path.join(folder, f"{stem}_{i}{ext}")
+                        if candidate not in used_arcs:
+                            arc = candidate
+                            break
+                used_arcs.add(arc)
+                z.write(real_p, arcname=arc)
                 added += 1
     if added == 0:
         try: os.remove(zip_path)
@@ -3852,17 +4322,19 @@ def make_zip_for_tasks(task_ids: List[int], mode="all"):
 # UI
 # =========================
 def nav(active):
-    items = [("home", "提交任务", "/"), ("queue", "处理中", "/queue"), ("history", "历史搜索", "/history"), ("trash", "回收站", "/trash")]
+    items = [("home", "提交任务", "/"), ("images", "图片", "/images"), ("videos", "视频", "/videos"), ("history", "历史", "/history")]
     return '<div class="tabs">' + ''.join(
         f'<a class="tab {"active" if active==key else ""}" href="{url}">{label}</a>' for key,label,url in items
     ) + '</div>'
 
 def html_layout(body, active="home", page_class=""):
-    auto_refresh = '<meta http-equiv="refresh" content="8">' if (_worker_running and active == 'queue') else ''
+    auto_refresh = ''
     active_home = 'active' if active == 'home' else ''
     active_queue = 'active' if active == 'queue' else ''
     active_history = 'active' if active == 'history' else ''
     active_trash = 'active' if active == 'trash' else ''
+    active_images = 'active' if active == 'images' else ''
+    active_videos = 'active' if active == 'videos' else ''
     return f"""
 <!doctype html>
 <html lang="zh-CN"><head>
@@ -3889,6 +4361,13 @@ button:disabled{{background:#999!important;cursor:not-allowed;opacity:.72}}
 .btn-danger{{background:#b91c1c!important;color:#fff!important}}
 .small{{color:#666;font-size:13px;line-height:1.5}}
 .status{{padding:5px 9px;border-radius:999px;background:#f0f0f0;display:inline-block;font-size:12px}}
+.sale-badge{{padding:5px 9px;border-radius:999px;display:inline-block;font-size:12px;font-weight:900;background:#e0f2fe;color:#075985}}
+.sale-badge.pre_sale{{background:#fef3c7;color:#92400e}}
+.sale-alert{{padding:5px 8px;border-radius:999px;background:#fee2e2;color:#991b1b;font-size:12px;font-weight:900}}
+.sale-fields{{border:1px solid #e5e7eb;border-radius:14px;padding:9px 10px;margin:10px 0;background:rgba(255,255,255,.74)}}
+.sale-fields .tag-picker{{margin:4px 0}}
+.release-date-row{{display:none}}
+.sale-fields:has(input[value="pre_sale"]:checked) .release-date-row{{display:block}}
 .need-rerun{{background:#fff7ed!important;color:#9a3412!important;border:1px solid #fed7aa!important}}
 .warn{{background:#fff7ed;border:1px solid #fed7aa;padding:10px;border-radius:12px;color:#9a3412}}
 .ok{{background:#ecfdf5;border:1px solid #a7f3d0;padding:10px;border-radius:12px;color:#065f46}}
@@ -3943,6 +4422,8 @@ button:disabled{{background:#999!important;cursor:not-allowed;opacity:.72}}
 .notify-count.show{{display:inline-block}}
 .rename-actions{{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}}
 .history-summary{{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px}}
+.date-dir-card{{display:block;text-decoration:none;color:#111}}
+.date-dir-card h2{{margin-bottom:4px}}
 .view-switch{{display:flex;gap:6px}}
 .view-switch a{{font-size:12px;padding:6px 9px;border-radius:999px;background:#f3f4f6;color:#111;text-decoration:none;font-weight:900}}
 .view-switch a.active{{background:#111;color:#fff}}
@@ -4228,8 +4709,12 @@ html,body{{max-width:100%;overflow-x:hidden!important;}}
 .task-title-index{{flex:0 0 auto;white-space:nowrap;}}
 .task-meta{{display:flex!important;align-items:center!important;flex-wrap:wrap!important;gap:4px 6px!important;font-size:12px!important;line-height:1.35!important;color:#666!important;margin:2px 0 0!important;}}
 .task-meta .status{{margin-right:0!important;}}
+.task-error{{display:flex!important;gap:6px!important;align-items:center!important;margin-top:5px!important;font-size:12px!important;color:#b91c1c!important;word-break:break-word!important;}}
+.task-error span{{flex:1;min-width:0;}}
+.task-error button{{width:auto!important;min-width:72px!important;padding:5px 7px!important;font-size:12px!important;}}
 .task-cat{{white-space:nowrap!important;color:#666!important;}}
 .task-date{{white-space:nowrap!important;color:#666!important;}}
+.task-quality{{color:#475569!important;}}
 .card-actions{{margin-top:6px!important;}}
 .more-mini summary{{padding-top:5px!important;}}
 .task-list.list-view .thumb-wrap{{width:88px!important;min-width:88px!important;}}
@@ -4600,6 +5085,49 @@ async function deleteSelectedTasks(){{
     alert('批量删除失败：'+e);
   }}
 }}
+function syncSaleFields(form){{
+  if(!form) return;
+  const checked = form.querySelector('input[name="sale_status"]:checked');
+  const row = form.querySelector('.release-date-row');
+  const dateInput = form.querySelector('input[name="release_date"]');
+  const isPreSale = checked && checked.value === 'pre_sale';
+  if(row) row.style.display = isPreSale ? 'block' : 'none';
+  if(dateInput) dateInput.required = !!isPreSale;
+}}
+function validateSaleFields(form){{
+  const checked = form ? form.querySelector('input[name="sale_status"]:checked') : null;
+  const dateInput = form ? form.querySelector('input[name="release_date"]') : null;
+  if(checked && checked.value === 'pre_sale' && (!dateInput || !dateInput.value)){{
+    alert('待发售必须填写预计发售日期');
+    if(dateInput) dateInput.focus();
+    return false;
+  }}
+  return true;
+}}
+async function editSaleStatus(id,currentStatus,currentDate){{
+  const statusInput = prompt('发售状态：输入 1=已发售，2=待发售', currentStatus === 'pre_sale' ? '2' : '1');
+  if(statusInput === null) return;
+  const status = String(statusInput).trim() === '2' || String(statusInput).trim() === '待发售' ? 'pre_sale' : 'released';
+  let releaseDate = currentDate || '';
+  if(status === 'pre_sale'){{
+    releaseDate = prompt('预计发售日期（YYYY-MM-DD）', releaseDate || '');
+    if(releaseDate === null) return;
+    releaseDate = String(releaseDate || '').trim();
+    if(!releaseDate){{alert('待发售必须填写预计发售日期');return;}}
+  }}else{{
+    const keepDate = prompt('预计发售日期可空（YYYY-MM-DD）', releaseDate || '');
+    if(keepDate === null) return;
+    releaseDate = String(keepDate || '').trim();
+  }}
+  const scopeBatch = confirm('默认建议修改整组。点“确定”修改整组，点“取消”只改此条。');
+  try{{
+    const res=await fetch('/api/update_sale_status',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{id:id,sale_status:status,release_date:releaseDate,scope:scopeBatch?'batch':'single'}})}});
+    const data=await res.json();
+    if(!data.ok){{alert(data.error || '修改失败');return;}}
+    alert(data.message || '已修改');
+    location.reload();
+  }}catch(e){{alert('修改失败：'+e);}}
+}}
 document.addEventListener('input', function(e){{if(e.target && e.target.classList && e.target.classList.contains('task-check')) updateSelectedCount();}});
 document.addEventListener('change', function(e){{if(e.target && e.target.classList && e.target.classList.contains('task-check')) updateSelectedCount();}});
 document.addEventListener('click', function(e){{if(e.target && e.target.classList && e.target.classList.contains('task-check')) setTimeout(updateSelectedCount, 0);}});
@@ -4663,6 +5191,7 @@ function validateEasyText(form, msg){{
     if(ta) ta.focus();
     return false;
   }}
+  if(!validateSaleFields(form)) return false;
   return lockEasySubmit(form);
 }}
 function validateEasyUpload(form){{
@@ -4670,6 +5199,7 @@ function validateEasyUpload(form){{
   const files = form.querySelector('input[type="file"]');
   if(!cat || !cat.value){{ alert('请选择任务类型'); if(cat) cat.focus(); return false; }}
   if(!files || !files.files || files.files.length === 0){{ alert('请选择文件'); return false; }}
+  if(!validateSaleFields(form)) return false;
   return lockEasySubmit(form);
 }}
 function syncUploadFileInput(categorySelect, notify){{
@@ -4709,9 +5239,9 @@ function lockEasySubmit(form){{
 </script>
 </head><body class="page-{h(page_class or active)}"><div class="container"><div class="topbar"><h1>图片视频自动处理</h1><div class="top-actions"><button type="button" class="notify-button" onclick="openNotifications()" aria-label="通知">🔔<span id="notify_count" class="notify-count">0</span></button><a class="logout-link" href="/logout" onclick="return confirmLogout()">退出登录</a></div></div>{nav(active)}{body}<div class="bottom-nav">
   <a class="{active_home}" href="/">🏠<br>首页</a>
-  <a class="{active_queue}" href="/queue">🔄<br>处理中</a>
+  <a class="{active_images}" href="/images">🖼️<br>图片</a>
+  <a class="{active_videos}" href="/videos">🎞️<br>视频</a>
   <a class="{active_history}" href="/history">🕘<br>历史</a>
-  <a class="{active_trash}" href="/trash">🗑️<br>回收站</a>
 </div><div class="easy-bottom-space"></div></div></body></html>
 """
 
@@ -4766,12 +5296,53 @@ def task_original_url(task):
             return value
     return ""
 
+def sale_status_label(task):
+    return "待发售" if task_sale_status(task) == "pre_sale" else "已发售"
+
+def sale_notice(task):
+    if task_sale_status(task) != "pre_sale":
+        return ""
+    release_date = str(task.get("release_date") or "").strip()
+    today = datetime.now().strftime("%Y-%m-%d")
+    if release_date == today:
+        return "今日发售"
+    if release_date and release_date < today:
+        return "已过预计日"
+    return ""
+
+def render_sale_meta(task):
+    release_date = str(task.get("release_date") or "").strip()
+    notice = sale_notice(task)
+    parts = [f'<span class="sale-badge {task_sale_status(task)}">{sale_status_label(task)}</span>']
+    if release_date:
+        parts.append(f'<span class="task-date">预计发售 {h(release_date)}</span>')
+    if notice:
+        parts.append(f'<span class="sale-alert">{h(notice)}</span>')
+    return "".join(parts)
+
+def render_quality_meta(task):
+    original = str(task.get("original_resolution") or "").strip()
+    final = str(task.get("final_resolution") or "").strip()
+    quality = str(task.get("quality_status") or "").strip()
+    if not any([original, final, quality]):
+        return ""
+    degraded = "已降级" if quality == "degraded" else "未降级"
+    parts = []
+    if original:
+        parts.append(f"原清晰度 {h(original)}")
+    if final:
+        parts.append(f"处理后 {h(final)}")
+    parts.append(degraded)
+    return '<span class="task-quality">' + "｜".join(parts) + "</span>"
+
 def render_task_item(task, checkbox=True):
     outputs = get_output_paths_for_task(task)
     thumb = task.get("thumbnail_path") or ""
     has_outputs = bool(outputs)
     status_val = str(task.get("status") or "")
-    need_rerun = (status_val == "失败") or (status_val == "已完成" and not has_outputs)
+    state_val = task_state(task)
+    complete_like = state_val in {"done", "done_degraded"} or status_val in {"已完成", "已降级完成"}
+    need_rerun = (state_val == "failed" or status_val == "失败") or (complete_like and not has_outputs)
     if thumb and path_exists(thumb):
         thumb_html = f'<img class="thumb" src="/thumbnail/{task["id"]}" loading="lazy">'
     else:
@@ -4780,7 +5351,7 @@ def render_task_item(task, checkbox=True):
     product = task_display_product_name(task)
     tags_html = render_task_tags(task)
     edit_btn = ""
-    if str(task.get("status") or "") == "已完成":
+    if complete_like:
         edit_btn = f"<button type=\"button\" class=\"edit-name-btn\" onclick='editTaskName({task['id']},{json.dumps(product, ensure_ascii=False)})'>✏️</button>"
     product_html = f'<span class="task-title-text">{h(product)}{edit_btn}</span>'
     media_kind = task.get("media_kind") or ""
@@ -4792,14 +5363,13 @@ def render_task_item(task, checkbox=True):
     source_btn = f'<a class="btn btn4" href="{h(original_url)}" target="_blank" rel="noopener">查看原链接</a>' if original_url else ''
     save_btn = f'<button type="button" onclick="saveOneTask({task["id"]})">保存</button>' if has_outputs else ''
     copy_btn = ""
-    if status_val == "已完成":
-        copy_result = get_or_create_task_copy_text(task["id"], regenerate=False)
-        copy_text = copy_result.get("text") if copy_result.get("ok") else ""
-        copy_btn = f'<button type="button" class="btn2" data-copy-text="{h(copy_text)}" onclick="copyTextFromButton(this)">复制文案</button>'
-    regen_copy_btn = f'<button type="button" class="btn4" onclick="copyTaskText({task["id"]}, true)">重新生成文案</button>' if status_val == "已完成" else ''
-    audio_btn = f'<a class="btn btn3" href="/audio_text/{task["id"]}">音频文字</a>' if status_val == "已完成" and str(media_kind) == "视频" else ''
+    if complete_like:
+        copy_btn = f'<button type="button" class="btn2" onclick="copyTaskText({task["id"]}, false)">复制文案</button>'
+    regen_copy_btn = f'<button type="button" class="btn4" onclick="copyTaskText({task["id"]}, true)">重新生成文案</button>' if complete_like else ''
+    audio_btn = f'<a class="btn btn3" href="/audio_text/{task["id"]}">音频文字</a>' if complete_like and str(media_kind) == "视频" else ''
     rerun_btn = f'<button type="button" class="btn4" onclick="rerunOne({task["id"]})">重跑</button>' if need_rerun else ''
-    action_html = preview_btn + source_btn + save_btn + copy_btn + regen_copy_btn + audio_btn + rerun_btn
+    sale_btn = f"<button type=\"button\" class=\"btn2\" onclick='editSaleStatus({task['id']},{json.dumps(task_sale_status(task), ensure_ascii=False)},{json.dumps(str(task.get('release_date') or ''), ensure_ascii=False)})'>编辑发售状态</button>"
+    action_html = preview_btn + source_btn + save_btn + copy_btn + regen_copy_btn + audio_btn + rerun_btn + sale_btn
     action_class = "card-actions"
     if action_html.count("</") <= 1:
         action_class += " only-one"
@@ -4828,7 +5398,11 @@ def render_task_item(task, checkbox=True):
     date_short = str(task.get("created_at") or "")
     if len(date_short) >= 16:
         date_short = date_short[5:16]
-    status_label = '需要重跑' if need_rerun else h(status_val)
+    error_text = task_error_short(task.get("error_short") or task.get("error") or "")
+    error_html = ""
+    if state_val == "failed" and error_text:
+        error_html = f'<div class="task-error"><span>{h(error_text)}</span><button type="button" class="btn4" data-copy-text="{h(error_text)}" onclick="copyTextFromButton(this)">复制错误</button></div>'
+    status_label = '需要重跑' if need_rerun else h(task_state_label(task))
     status_class = 'status need-rerun' if need_rerun else 'status'
     return f"""
     <div class="task-card">
@@ -4836,7 +5410,8 @@ def render_task_item(task, checkbox=True):
       <div class="task-main">
         {tags_html}
         <div class="task-title">{product_html}</div>
-        <div class="task-meta"><span class="{status_class}">{status_label}</span><span class="task-cat">{h(task.get('category'))}</span><span class="task-date">{h(date_short)}</span></div>
+        <div class="task-meta"><span class="{status_class}">{status_label}</span>{render_sale_meta(task)}{render_quality_meta(task)}<span class="task-cat">{h(task.get('category'))}</span><span class="task-date">{h(date_short)}</span></div>
+        {error_html}
         <div class="{action_class}">{action_html}</div>
         <details class="more-mini"><summary>更多版本</summary><div class="more-links">{more_links or '<span class="small">暂无输出文件</span>'}</div></details>
       </div>
@@ -5018,7 +5593,17 @@ def shortcut_list_file(token: str):
         raise HTTPException(status_code=404, detail="清单不存在")
     with open(txt_path, "r", encoding="utf-8") as f:
         content = f.read()
-    return PlainTextResponse(content, media_type="text/plain; charset=utf-8")
+    content_bytes = content.encode("utf-8")
+    return PlainTextResponse(
+        content,
+        media_type="text/plain; charset=utf-8",
+        headers={
+            "Content-Length": str(len(content_bytes)),
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 def _write_shortcut_url_list(urls):
@@ -5144,19 +5729,24 @@ self.addEventListener('activate', event => event.waitUntil(self.clients.claim())
 @app.on_event("startup")
 def startup():
     init_db()
+    recover_incomplete_tasks()
+    worker_loop()
 
 @app.get("/", response_class=HTMLResponse)
-def home():
+def home(message: str = ""):
     counts = task_counts()
     recent = query_tasks(limit=4)
     recent_html = "".join(render_task_item(t, checkbox=False) for t in recent) or '<p class="small">暂无任务。</p>'
+    message_html = f'<div class="card"><div class="ok">{h(message)}</div><p class="small">后台会继续处理图片/视频/IG/Rakuten/音频文字等任务。</p></div>' if message else ""
     body = f"""
+{message_html}
 <div class="card home-status-card">
   <div class="easy-status">
     <span>等待中 {counts['等待中']}</span>
     <span>处理中 {counts['处理中']}</span>
     <span>已完成 {counts['已完成']}</span>
     <span>失败 {counts['失败']}</span>
+    <span>降级 {counts['已降级完成']}</span>
   </div>
   <p class="small"><b>{h(_last_run.get('status'))}</b> {h(_last_run.get('time'))}　{h(_last_run.get('message') or '')}</p>
 </div>
@@ -5166,18 +5756,21 @@ def home():
     <h2>📷 商品图片</h2>
     <p>乐天、Yahoo、PLAZA、Lemon8、Instagram图片帖、图片直链。</p>
     <div class="easy-tip">可以直接粘贴整段分享文案；Instagram 多图链接会尽量自动识别真实张数，并一次处理全部图片。</div>
+    <p class="small">提交时可选择已发售 / 待发售。</p>
     <a class="btn easy-big-btn" href="/easy/image">开始处理图片</a>
   </div>
   <div class="easy-card video">
     <h2>🎬 线上视频</h2>
     <p>Instagram Reel、TikTok、YouTube 等视频链接。</p>
     <div class="easy-tip">粘贴一个或多个视频链接，一行一个即可。</div>
+    <p class="small">提交时可选择已发售 / 待发售。</p>
     <a class="btn easy-big-btn" href="/easy/video">开始处理视频</a>
   </div>
   <div class="easy-card upload">
     <h2>📁 上传文件</h2>
     <p>上传手机里的自拍图或自拍视频，可一次选择多个文件。</p>
     <div class="easy-tip">上传前只需要选择：自拍图 / 自拍视频。</div>
+    <p class="small">提交时可选择已发售 / 待发售。</p>
     <a class="btn easy-big-btn" href="/easy/upload">上传文件</a>
   </div>
   <div class="easy-card image">
@@ -5191,6 +5784,7 @@ def home():
 <div class="easy-card camp" style="margin-top:14px;">
   <h2>🏕️ 露营视频</h2>
   <p>适合线上链接下载的露营/户外视频。按“露营视频”分类处理。</p>
+  <p class="small">提交时可选择已发售 / 待发售。</p>
   <a class="btn easy-big-btn" href="/easy/camp">处理露营视频</a>
 </div>
 
@@ -5226,6 +5820,7 @@ def easy_image(error: str = ""):
     <input name="product_name" placeholder="不填时会尽量从分享文案里自动提取">
     <label>标签，可多选</label>
     {render_tag_picker(compact=True)}
+    {render_sale_fields()}
     <button type="submit">开始处理图片</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -5251,6 +5846,7 @@ def easy_video(error: str = ""):
     <input name="product_name" placeholder="不填自动识别">
     <label>标签，可多选</label>
     {render_tag_picker(compact=True)}
+    {render_sale_fields()}
     <button type="submit">开始处理视频</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -5276,6 +5872,7 @@ def easy_camp(error: str = ""):
     <input name="product_name" placeholder="不填自动识别">
     <label>标签，可多选</label>
     {render_tag_picker(compact=True)}
+    {render_sale_fields()}
     <button type="submit">开始处理露营视频</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -5304,6 +5901,7 @@ def easy_upload(error: str = ""):
     <input name="product_name" placeholder="同一批同一商品时可填写">
     <label>标签，可多选</label>
     {render_tag_picker(compact=True)}
+    {render_sale_fields()}
     <button type="submit">上传并处理</button>
   </form>
   <a class="btn btn2" href="/">返回首页</a>
@@ -5335,15 +5933,17 @@ def easy_poster(error: str = ""):
 
 
 @app.get("/queue", response_class=HTMLResponse)
-def queue():
+def queue(message: str = ""):
     counts = task_counts()
     active = query_tasks(only_active=True, limit=120)
     active_html = "".join(render_task_item(t, checkbox=False) for t in active) or '<p class="small">暂无等待/处理中/失败任务。</p>'
     body = f"""
+{f'<div class="ok">{h(message)}</div>' if message else ''}
 <div class="card">
   <div class="grid4">
     <div class="ok">等待中：{counts['等待中']}</div><div class="ok">处理中：{counts['处理中']}</div>
     <div class="ok">已完成：{counts['已完成']}</div><div class="warn">失败：{counts['失败']}</div>
+    <div class="ok">降级完成：{counts['已降级完成']}</div>
   </div>
   <p><span class="status">{h(_last_run.get("status"))}</span> {h(_last_run.get("time"))}</p>
   <pre class="small">{h(_last_run.get("message") or "")}</pre>
@@ -5356,8 +5956,16 @@ def queue():
 """
     return HTMLResponse(html_layout(body, "queue"))
 
+@app.get("/images", response_class=HTMLResponse)
+def images_page(sale_status: str = "", page: int = 1):
+    return render_media_page("图片", "图片", "images", sale_status=sale_status, page=page)
 
-def query_tasks_count(q="", status="", category="", media_kind="", today_only=False, selected_tags=None):
+@app.get("/videos", response_class=HTMLResponse)
+def videos_page(sale_status: str = "", page: int = 1):
+    return render_media_page("视频", "视频", "videos", sale_status=sale_status, page=page)
+
+
+def query_tasks_count(q="", status="", category="", media_kind="", today_only=False, selected_tags=None, sale_status="", history_date=""):
     init_db()
     where = ["COALESCE(status,'')<>'已删除'"]
     args = []
@@ -5374,6 +5982,12 @@ def query_tasks_count(q="", status="", category="", media_kind="", today_only=Fa
     if media_kind:
         where.append("media_kind=?")
         args.append(media_kind)
+    if sale_status:
+        where.append("COALESCE(sale_status,'released')=?")
+        args.append(normalize_sale_status(sale_status))
+    if history_date:
+        where.append("COALESCE(NULLIF(history_group_date,''), substr(COALESCE(NULLIF(finished_at,''), created_at), 1, 10))=?")
+        args.append(history_date)
     if today_only:
         where.append("created_at LIKE ?")
         args.append(datetime.now().strftime("%Y-%m-%d") + "%")
@@ -5385,7 +5999,7 @@ def query_tasks_count(q="", status="", category="", media_kind="", today_only=Fa
         row = conn.execute(sql, args).fetchone()
         return int(row["c"] if row else 0)
 
-def query_tasks_page(q="", status="", category="", media_kind="", today_only=False, selected_tags=None, limit=20, offset=0):
+def query_tasks_page(q="", status="", category="", media_kind="", today_only=False, selected_tags=None, sale_status="", history_date="", limit=20, offset=0):
     init_db()
     where = ["COALESCE(status,'')<>'已删除'"]
     args = []
@@ -5402,35 +6016,202 @@ def query_tasks_page(q="", status="", category="", media_kind="", today_only=Fal
     if media_kind:
         where.append("media_kind=?")
         args.append(media_kind)
+    if sale_status:
+        where.append("COALESCE(sale_status,'released')=?")
+        args.append(normalize_sale_status(sale_status))
+    if history_date:
+        where.append("COALESCE(NULLIF(history_group_date,''), substr(COALESCE(NULLIF(finished_at,''), created_at), 1, 10))=?")
+        args.append(history_date)
     if today_only:
         where.append("created_at LIKE ?")
         args.append(datetime.now().strftime("%Y-%m-%d") + "%")
     _append_tag_filter(where, args, selected_tags)
-    sql = "SELECT * FROM tasks"
+    sql = f"SELECT {TASK_LIST_COLUMNS} FROM tasks"
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY id DESC LIMIT ? OFFSET ?"
+    sql += " ORDER BY COALESCE(NULLIF(history_group_date,''), substr(COALESCE(NULLIF(finished_at,''), created_at), 1, 10)) DESC, id DESC LIMIT ? OFFSET ?"
     args += [int(limit), int(offset)]
     with db_connect() as conn:
         return [dict(r) for r in conn.execute(sql, args).fetchall()]
 
+def history_date_groups():
+    init_db()
+    sql = """
+    SELECT
+      COALESCE(NULLIF(history_group_date,''), substr(COALESCE(NULLIF(finished_at,''), created_at), 1, 10)) AS group_date,
+      SUM(CASE WHEN media_kind='图片' THEN 1 ELSE 0 END) AS image_count,
+      SUM(CASE WHEN media_kind='视频' THEN 1 ELSE 0 END) AS video_count,
+      SUM(CASE WHEN COALESCE(sale_status,'released')='pre_sale' THEN 1 ELSE 0 END) AS pre_sale_count
+    FROM tasks
+    WHERE COALESCE(status,'')<>'已删除'
+    GROUP BY group_date
+    ORDER BY group_date DESC
+    """
+    with db_connect() as conn:
+        return [dict(r) for r in conn.execute(sql).fetchall() if r["group_date"]]
+
+def format_history_date_label(date_text):
+    try:
+        dt = datetime.strptime(str(date_text), "%Y-%m-%d")
+        return f"{dt.year}年{dt.month}月{dt.day}日"
+    except Exception:
+        return str(date_text or "未分组")
+
+def sale_filter_chip(base_url, current, label, value, page=1):
+    params = []
+    if value:
+        params.append("sale_status=" + quote(value))
+    if page and page != 1:
+        params.append("page=" + quote(str(page)))
+    href = base_url + (("?" + "&".join(params)) if params else "")
+    active = normalize_sale_status(current) == value if value else not current
+    return f'<a class="history-chip {"active" if active else ""}" href="{href}">{label}</a>'
+
+def render_save_modal_html():
+    return """
+<div id="save_modal" class="modal-mask" onclick="if(event.target===this) closeSaveModal()">
+  <div class="modal-box" onclick="event.stopPropagation()">
+    <h3>保存哪个版本？</h3>
+    <p id="modal_selected_count" class="small">将保存你勾选的任务。</p>
+    <p class="small">iPhone 会自动打开快捷指令保存到相册；安卓会依次下载。</p>
+    <div class="version-grid">
+      <label class="opt-image"><input type="radio" name="save_version" value="image_zhaocaimao_1比1" checked> 图片招财猫 1比1</label>
+      <label class="opt-image"><input type="radio" name="save_version" value="image_zhaocaimao_原图比例"> 图片招财猫 原图比例</label>
+      <label class="opt-image"><input type="radio" name="save_version" value="image_chibakanna_1比1"> 图片 chibakanna 1比1</label>
+      <label class="opt-image"><input type="radio" name="save_version" value="image_chibakanna_原图比例"> 图片 chibakanna 原图比例</label>
+      <label class="opt-image"><input type="radio" name="save_version" value="image_no_watermark_1比1"> 图片无水印 1比1</label>
+      <label class="opt-image"><input type="radio" name="save_version" value="image_no_watermark_原图比例"> 图片无水印 原图比例</label>
+      <label class="opt-image"><input type="radio" name="save_version" value="image_original"> 图片原图</label>
+      <label class="opt-video"><input type="radio" name="save_version" value="zhaocaimao_9比16"> 视频招财猫 9:16</label>
+      <label class="opt-video"><input type="radio" name="save_version" value="zhaocaimao_3比4"> 视频招财猫 3:4</label>
+      <label class="opt-video"><input type="radio" name="save_version" value="chibakanna_9比16"> 视频 chibakanna 9:16</label>
+      <label class="opt-video"><input type="radio" name="save_version" value="chibakanna_3比4"> 视频 chibakanna 3:4</label>
+      <label class="opt-video"><input type="radio" name="save_version" value="no_watermark_9比16"> 视频无水印 9:16</label>
+      <label class="opt-video"><input type="radio" name="save_version" value="no_watermark_3比4"> 视频无水印 3:4</label>
+    </div>
+    <div class="modal-actions">
+      <button type="button" class="btn2" onclick="closeSaveModal()">取消</button>
+      <button type="button" class="save-main" onclick="confirmSaveVersion()">确定保存</button>
+    </div>
+  </div>
+</div>
+"""
+
+def render_selected_action_bar_html():
+    return """
+<div id="float_save_bar" class="float-save-bar">
+  <div id="float_save_text" class="float-save-text">已选 0 个素材</div>
+  <button type="button" onclick="openSaveModal()">保存到相册</button>
+  <button type="button" class="btn4" onclick="renameSelectedTasks()">改名</button>
+  <button type="button" class="delete-selected-btn" onclick="deleteSelectedTasks()">删除选中</button>
+</div>
+"""
+
+def render_media_page(media_kind, title, active, sale_status="", page=1):
+    page_size = 25
+    sale_status = normalize_sale_status(sale_status) if sale_status else ""
+    page = max(1, int(page or 1))
+    total = query_tasks_count(media_kind=media_kind, sale_status=sale_status)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    rows = query_tasks_page(media_kind=media_kind, sale_status=sale_status, limit=page_size, offset=(page - 1) * page_size)
+    base_url = "/images" if media_kind == "图片" else "/videos"
+    def page_url(target):
+        arr = []
+        if sale_status:
+            arr.append("sale_status=" + quote(sale_status))
+        if target:
+            arr.append("page=" + quote(str(target)))
+        return base_url + (("?" + "&".join(arr)) if arr else "")
+    task_html = "".join(render_task_item(t, checkbox=True) for t in rows) or '<p class="small">暂无结果。</p>'
+    prev_link = page_url(page - 1) if page > 1 else ""
+    next_link = page_url(page + 1) if page < total_pages else ""
+    page_html = '<div class="page-row">'
+    page_html += f'<a href="{prev_link}">上一页</a>' if prev_link else '<span>上一页</span>'
+    page_html += f'<span class="current">{page} / {total_pages}</span>'
+    page_html += f'<a href="{next_link}">下一页</a>' if next_link else '<span>下一页</span>'
+    page_html += '</div>'
+    body = f"""
+<div class="history-toolbar">
+  <h2 style="margin-bottom:6px;">{h(title)}</h2>
+  <div class="history-filter-row">
+    {sale_filter_chip(base_url, sale_status, "全部", "")}
+    {sale_filter_chip(base_url, sale_status, "已发售", "released")}
+    {sale_filter_chip(base_url, sale_status, "待发售", "pre_sale")}
+  </div>
+  <div class="history-summary"><div class="small">共 {total} 条，每页 {page_size} 条。已选 <b id="selected_count">0</b> 个。</div><a class="btn btn2" href="{h(page_url(page))}">刷新</a></div>
+  <div class="primary-actions">
+    <button type="button" class="save-main" onclick="openSaveModal()">保存选中到相册</button>
+  </div>
+</div>
+{render_selected_action_bar_html()}
+<form id="zip_form" action="/zip_selected" method="post">
+  <input type="hidden" id="zip_mode" name="mode" value="all">
+  <div class="card">
+    <div class="select-row">
+      <button type="button" class="select-btn" onclick="togglePageSelect()">全选/取消本页</button>
+      <span id="selected_hint" class="small">勾选后点“保存选中到相册”</span>
+    </div>
+    <div class="task-list list-view">{task_html}</div>
+    {page_html}
+    <details class="zip-details">
+      <summary>其他功能：ZIP打包下载</summary>
+      <div class="zip-actions">
+        <button type="button" onclick="setZipMode('all')">打包全部</button>
+        <button type="button" onclick="setZipMode('no_watermark')">打包无水印</button>
+        <button type="button" onclick="setZipMode('chibakanna')">打包chibakanna</button>
+        <button type="button" onclick="setZipMode('zhaocaimao')">打包招财猫</button>
+        <button type="button" onclick="setZipMode('copy')">只打包文案</button>
+      </div>
+    </details>
+  </div>
+</form>
+{render_save_modal_html()}
+"""
+    return HTMLResponse(html_layout(body, active))
+
 @app.get("/history", response_class=HTMLResponse)
-def history(q: str = "", status: str = "", category: str = "", media_kind: str = "", today: int = 0, tags: List[str] = Query(default=[]), view: str = "list", page: int = 1, message: str = ""):
-    page_size = 20
-    today_only = bool(int(today or 0))
+def history(q: str = "", status: str = "", category: str = "", media_kind: str = "", today: int = 0, tags: List[str] = Query(default=[]), view: str = "list", page: int = 1, message: str = "", date: str = "", sale_status: str = ""):
     selected_tags = normalize_tags(tags)
+    if not any([q, status, category, media_kind, today, selected_tags, date, sale_status]):
+        groups = history_date_groups()
+        cards = []
+        for g in groups:
+            date_text = str(g.get("group_date") or "")
+            cards.append(f"""
+<a class="card date-dir-card" href="/history?date={quote(date_text)}">
+  <h2>{h(format_history_date_label(date_text))}</h2>
+  <p class="small">图片{int(g.get('image_count') or 0)} / 视频{int(g.get('video_count') or 0)} / 待发售{int(g.get('pre_sale_count') or 0)}</p>
+</a>
+""")
+        body = f"""
+{f'<div class="ok">{h(message)}</div>' if message else ''}
+<div class="history-toolbar">
+  <h2 style="margin-bottom:6px;">历史</h2>
+  <div class="history-filter-row">
+    <a class="history-chip" href="/images">图片页</a>
+    <a class="history-chip" href="/videos">视频页</a>
+    <a class="history-chip" href="/history?q=">搜索筛选</a>
+  </div>
+</div>
+{''.join(cards) if cards else '<div class="card"><p class="small">暂无历史。</p></div>'}
+"""
+        return HTMLResponse(html_layout(body, "history"))
+    page_size = 1000 if date else 20
+    today_only = bool(int(today or 0))
+    sale_status = normalize_sale_status(sale_status) if sale_status else ""
     view = view if view in ["list", "grid"] else "list"
     page = max(1, int(page or 1))
-    total = query_tasks_count(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, selected_tags=selected_tags)
+    total = query_tasks_count(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, selected_tags=selected_tags, sale_status=sale_status, history_date=date)
     total_pages = max(1, (total + page_size - 1) // page_size)
     if page > total_pages:
         page = total_pages
     offset = (page - 1) * page_size
-    rows = query_tasks_page(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, selected_tags=selected_tags, limit=page_size, offset=offset)
+    rows = query_tasks_page(q=q, status=status, category=category, media_kind=media_kind, today_only=today_only, selected_tags=selected_tags, sale_status=sale_status, history_date=date, limit=page_size, offset=offset)
     task_html = "".join(render_task_item(t, checkbox=True) for t in rows) or '<p class="small">暂无结果。</p>'
 
     def build_url(**kwargs):
-        params = {"q": q, "status": status, "category": category, "media_kind": media_kind, "today": 1 if today_only else 0, "view": view, "page": page}
+        params = {"q": q, "status": status, "category": category, "media_kind": media_kind, "today": 1 if today_only else 0, "view": view, "page": page, "date": date, "sale_status": sale_status}
         scalar_kwargs = {k: v for k, v in kwargs.items() if k != "tags"}
         params.update(scalar_kwargs)
         arr = []
@@ -5451,6 +6232,10 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
             active = (media_kind or "") == value
             target = "" if active else value
             href = build_url(media_kind=target, page=1)
+        elif key == "sale_status":
+            active = (sale_status or "") == value
+            target = "" if active else value
+            href = build_url(sale_status=target, page=1)
         else:
             active = False
             href = build_url(page=1)
@@ -5474,14 +6259,17 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
 
     list_link = build_url(view="list", page=1)
     grid_link = build_url(view="grid", page=1)
+    refresh_link = build_url(page=page)
     body = f"""
 {f'<div class="ok">{h(message)}</div>' if message else ''}
 <div class="history-toolbar">
-  <h2 style="margin-bottom:6px;">历史</h2>
+  <h2 style="margin-bottom:6px;">{h(format_history_date_label(date)) if date else '历史'}</h2>
   <form method="get" action="/history">
     <div class="history-search">
       <input name="q" value="{h(q)}" placeholder="搜索商品名 / 编号 / 链接">
       <input type="hidden" name="media_kind" value="{h(media_kind)}">
+      <input type="hidden" name="date" value="{h(date)}">
+      <input type="hidden" name="sale_status" value="{h(sale_status)}">
       <input type="hidden" name="today" value="{1 if today_only else 0}">
       <input type="hidden" name="view" value="{h(view)}">
       {tag_hidden_html}
@@ -5492,12 +6280,15 @@ def history(q: str = "", status: str = "", category: str = "", media_kind: str =
     {chip("当天", "today", "")}
     {chip("图片", "media_kind", "图片")}
     {chip("视频", "media_kind", "视频")}
+    {chip("已发售", "sale_status", "released")}
+    {chip("待发售", "sale_status", "pre_sale")}
     <a class="history-chip" href="/history">全部</a>
   </div>
   <div class="history-tag-row">{tag_filter_html}</div>
   <div class="history-summary">
     <div class="small">共 {total} 条，每页 {page_size} 条。已选 <b id="selected_count">0</b> 个。</div>
     <div class="view-switch">
+      <a href="{refresh_link}">刷新</a>
       <a class="{'active' if view=='list' else ''}" href="{list_link}">一列</a>
       <a class="{'active' if view=='grid' else ''}" href="{grid_link}">两列</a>
     </div>
@@ -5856,12 +6647,16 @@ def trash_cleanup_old():
     return RedirectResponse("/trash?message=" + quote(message), status_code=303)
 
 @app.post("/submit_links")
-def submit_links(category: str = Form(""), links: str = Form(""), product_name: str = Form(""), crf: str = Form(""), preset: str = Form(""), tags: List[str] = Form(default=[])):
+def submit_links(category: str = Form(""), links: str = Form(""), product_name: str = Form(""), crf: str = Form(""), preset: str = Form(""), tags: List[str] = Form(default=[]), sale_status: str = Form("released"), release_date: str = Form("")):
     category = str(category or "").strip()
+    target = "/easy/video" if category == "线上视频" else "/easy/camp" if category == "露营视频" else "/easy/image"
+    try:
+        sale_status, release_date = validate_sale_form(sale_status, release_date)
+    except Exception as exc:
+        return RedirectResponse(target + "?error=" + quote(str(exc)), status_code=303)
     if not category or category == "自动识别":
         return RedirectResponse("/easy/image?error=" + quote("请选择任务类型"), status_code=303)
     if not str(links or "").strip():
-        target = "/easy/video" if category == "线上视频" else "/easy/camp" if category == "露营视频" else "/easy/image"
         return RedirectResponse(target + "?error=" + quote("请粘贴链接"), status_code=303)
 
     items = split_share_blocks(links)
@@ -5876,9 +6671,6 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
         original_url = str(item.get("url") or "").strip()
         item["source_url"] = item.get("source_url") or original_url
         item["url"] = clean_shared_url(original_url)
-    items = expand_instagram_image_items(items, category)
-    items = expand_online_page_image_items(items, category)
-
     batch_id = uuid.uuid4().hex[:10]
     for item in items:
         link = item["url"]
@@ -5890,13 +6682,17 @@ def submit_links(category: str = Form(""), links: str = Form(""), product_name: 
         else:
             kind = guess_kind_from_url_or_file(link)
         task_category = "线上视频" if category == "线上图片" and kind == "视频" else ("露营图片" if category == "露营视频" and kind == "图片" else category)
-        create_task(task_category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link, tags=tags)
+        create_task(task_category, kind, "url", link, product_name=title, crf=crf, preset=preset, note="网页分享文案/链接", batch_id=batch_id, source_url=item.get("source_url") or link, tags=tags, sale_status=sale_status, release_date=release_date)
     worker_loop()
-    return RedirectResponse("/", status_code=303)
+    return RedirectResponse("/?message=" + quote("任务已加入后台处理，可离开页面"), status_code=303)
 
 @app.post("/upload")
-def upload_files(category: str = Form(""), product_name: str = Form(""), tags: List[str] = Form(default=[]), files: List[UploadFile] = File(default=[])):
+def upload_files(category: str = Form(""), product_name: str = Form(""), tags: List[str] = Form(default=[]), sale_status: str = Form("released"), release_date: str = Form(""), files: List[UploadFile] = File(default=[])):
     category = str(category or "").strip()
+    try:
+        sale_status, release_date = validate_sale_form(sale_status, release_date)
+    except Exception as exc:
+        return RedirectResponse("/easy/upload?error=" + quote(str(exc)), status_code=303)
     if category not in ["自拍图", "自拍视频"]:
         return RedirectResponse("/easy/upload?error=" + quote("请选择任务类型"), status_code=303)
     if not files:
@@ -5919,9 +6715,9 @@ def upload_files(category: str = Form(""), product_name: str = Form(""), tags: L
             media_kind = "图片"
         elif category == "自拍视频":
             media_kind = "视频"
-        create_task(category, media_kind, "file", path, product_name=numbered_name, note="网页批量上传", batch_id=batch_id, tags=tags)
+        create_task(category, media_kind, "file", path, product_name=numbered_name, note="网页批量上传", batch_id=batch_id, tags=tags, sale_status=sale_status, release_date=release_date)
     worker_loop()
-    return RedirectResponse("/", status_code=303)
+    return RedirectResponse("/?message=" + quote("任务已加入后台处理，可离开页面"), status_code=303)
 
 @app.get("/run")
 def run_queue():
@@ -5955,16 +6751,19 @@ def audio_text_detail(task_id: int, message: str = ""):
     lang = str(task.get("audio_text_lang") or "").strip()
     err = str(task.get("audio_text_error") or "").strip()
     updated = str(task.get("audio_text_updated_at") or "").strip()
+    asr_backend = str(task.get("audio_asr_backend") or detect_asr_backend()).strip() or "unavailable"
     title = task_display_product_name(task)
     notice = f'<p class="ok">{h(message)}</p>' if message else ""
     err_html = f'<p class="warn">{h(err)}</p>' if err and status in {"error", "music_only", "no_speech"} else ""
+    install_html = f'<p class="small">安装提示：<code>{h(ASR_INSTALL_HINT)}</code></p>' if asr_backend == "unavailable" else ""
     retranslate_disabled = "disabled" if not original else ""
     body = f"""
 <div class="card">
   <h2>{h(title)}｜音频文字</h2>
   {notice}
-  <p class="small">状态：{h(status)}｜语言：{h(lang or "未知")}｜更新时间：{h(updated or "-")}</p>
+  <p class="small">状态：{h(status)}｜语言：{h(lang or "未知")}｜ASR后端：{h(asr_backend)}｜更新时间：{h(updated or "-")}</p>
   {err_html}
+  {install_html}
   <div class="audio-text-grid">
     <section>
       <h3>原文</h3>
@@ -6048,11 +6847,17 @@ def preview(request: Request, path: str, task_id: int = 0):
     )
     original_url = ""
     copy_text_button = ""
+    list_url = "/history"
     if task_id:
         with db_connect() as conn:
             row = conn.execute("SELECT * FROM tasks WHERE id=?", (int(task_id),)).fetchone()
         if row:
-            original_url = task_original_url(dict(row))
+            task_row = dict(row)
+            original_url = task_original_url(task_row)
+            if str(task_row.get("media_kind") or "") == "图片":
+                list_url = "/images"
+            elif str(task_row.get("media_kind") or "") == "视频":
+                list_url = "/videos"
     if ext in IMAGE_EXTS:
         media = f'<img class="preview-media" src="/inline?path={h(path)}">'
     elif ext in VIDEO_EXTS:
@@ -6085,8 +6890,9 @@ def preview(request: Request, path: str, task_id: int = 0):
   {f'<a class="btn btn4" href="{h(original_url)}" target="_blank" rel="noopener">查看原链接</a>' if original_url else ''}
   <a class="btn btn3" href="{inline_url}" target="_blank">iPhone打开独立页</a>
   <a class="btn btn2" href="/download?path={h(path)}">保存到文件App/下载</a>
+  <a class="btn btn2" href="javascript:history.back()">返回上一页</a>
+  <a class="btn btn3" href="{h(list_url)}">回到列表</a>
   <a class="btn btn2" href="/ios_shortcut">快捷指令设置</a>
-  <a class="btn btn2" href="javascript:history.back()">返回</a>
 </div>
 """
     return HTMLResponse(html_layout(body, "history"))
@@ -6099,21 +6905,7 @@ def inline_file(path: str):
         raise HTTPException(status_code=403, detail="不允许访问该路径")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="文件不存在")
-    ext = os.path.splitext(path.lower())[1]
-    media_type = None
-    if ext in [".jpg", ".jpeg"]:
-        media_type = "image/jpeg"
-    elif ext == ".png":
-        media_type = "image/png"
-    elif ext == ".webp":
-        media_type = "image/webp"
-    elif ext == ".mp4":
-        media_type = "video/mp4"
-    elif ext in [".mov", ".m4v"]:
-        media_type = "video/quicktime"
-    elif ext == ".txt":
-        media_type = "text/plain; charset=utf-8"
-    return FileResponse(path, media_type=media_type)
+    return compatible_file_response(path, inline=True)
 
 @app.get("/raw")
 def raw_file(path: str):
@@ -6123,7 +6915,7 @@ def raw_file(path: str):
         raise HTTPException(status_code=403, detail="不允许访问该路径")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(path, filename=os.path.basename(path))
+    return compatible_file_response(path)
 
 @app.get("/download")
 def download(path: str):
@@ -6133,19 +6925,19 @@ def download(path: str):
         raise HTTPException(status_code=403, detail="不允许下载该路径")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(path, filename=os.path.basename(path))
+    return compatible_file_response(path)
 
 @app.get("/zip_one/{task_id}")
 def zip_one(task_id: int, mode: str = "all"):
     zip_path = make_zip_for_tasks([task_id], mode=mode)
-    return FileResponse(zip_path, filename=os.path.basename(zip_path))
+    return compatible_file_response(zip_path, media_type="application/zip")
 
 @app.post("/zip_selected")
 def zip_selected(task_ids: List[int] = Form([]), mode: str = Form("all")):
     if not task_ids:
         raise HTTPException(status_code=400, detail="请先勾选任务")
     zip_path = make_zip_for_tasks(task_ids, mode=mode)
-    return FileResponse(zip_path, filename=os.path.basename(zip_path))
+    return compatible_file_response(zip_path, media_type="application/zip")
 
 @app.get("/regen_thumbnails")
 def regen_thumbnails():
@@ -6172,19 +6964,7 @@ def ios_save_file(path: str):
         raise HTTPException(status_code=403, detail="不允许访问该路径")
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="文件不存在")
-    ext = os.path.splitext(path.lower())[1]
-    media_type = None
-    if ext in [".jpg", ".jpeg"]:
-        media_type = "image/jpeg"
-    elif ext == ".png":
-        media_type = "image/png"
-    elif ext == ".webp":
-        media_type = "image/webp"
-    elif ext == ".mp4":
-        media_type = "video/mp4"
-    elif ext in [".mov", ".m4v"]:
-        media_type = "video/quicktime"
-    return FileResponse(path, media_type=media_type, filename=os.path.basename(path))
+    return compatible_file_response(path)
 
 def _norm_key_for_match(value):
     s = str(value or "").lower()
@@ -6262,12 +7042,18 @@ def rerun_tasks(payload: dict):
         for tid in ids:
             conn.execute("""
             UPDATE tasks
-            SET status='等待中', error='', started_at='', finished_at='', output_json='{}', thumbnail_path=''
+            SET status='等待中', task_state='pending', error='', error_short='', queued_at=?, started_at='', finished_at='', output_json='{}', thumbnail_path=''
             WHERE id=?
-            """, (tid,))
+            """, (now_str(), tid))
         conn.commit()
     worker_loop()
     return JSONResponse({"ok": True, "count": len(ids)})
+
+@app.get("/reset_processing")
+def reset_processing():
+    recovered = recover_incomplete_tasks()
+    worker_loop()
+    return RedirectResponse("/queue?message=" + quote(f"已恢复 {len(recovered)} 个任务"), status_code=303)
 
 
 def _collect_save_urls_for_task_ids(request: Request, task_ids, mode: str):
@@ -6331,6 +7117,7 @@ def api_save_urls(request: Request, ids: str = "", mode: str = "image_zhaocaimao
 def api_status():
     return JSONResponse({
         "running": _worker_running,
+        "background_workers": _background_worker_running,
         "image_workers": _image_worker_running,
         "video_workers": _video_worker_running,
         "last_run": _last_run,
@@ -6379,3 +7166,37 @@ def api_rename_task(payload: dict):
             "results": results,
         }, status_code=400)
     return JSONResponse({"ok": True, "count": len(results), "renamed_files": renamed_files, "message": f"已修改 {len(results)} 个任务，重命名文件 {renamed_files} 个", "results": results})
+
+@app.post("/api/update_sale_status")
+def api_update_sale_status(payload: dict):
+    try:
+        task_id = int(payload.get("id"))
+    except Exception:
+        return JSONResponse({"ok": False, "error": "任务ID无效"}, status_code=400)
+    task = get_task_by_id(task_id)
+    if not task:
+        return JSONResponse({"ok": False, "error": "任务不存在"}, status_code=404)
+    try:
+        sale_status, release_date = validate_sale_form(payload.get("sale_status"), payload.get("release_date"))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    scope = str(payload.get("scope") or "batch")
+    now = now_str()
+    target_ids = [task_id]
+    if scope == "batch" and task.get("batch_id"):
+        with db_connect() as conn:
+            target_ids = [int(r["id"]) for r in conn.execute(
+                "SELECT id FROM tasks WHERE batch_id=? AND COALESCE(status,'')<>'已删除'",
+                (task.get("batch_id"),)
+            ).fetchall()]
+    with db_connect() as conn:
+        for tid in target_ids:
+            row = conn.execute("SELECT created_at FROM tasks WHERE id=?", (tid,)).fetchone()
+            created_at = row["created_at"] if row else now
+            group_date = build_history_group_date(sale_status, release_date, created_at)
+            conn.execute(
+                "UPDATE tasks SET sale_status=?, release_date=?, history_group_date=? WHERE id=?",
+                (sale_status, release_date, group_date, tid)
+            )
+        conn.commit()
+    return JSONResponse({"ok": True, "count": len(target_ids), "message": f"已修改 {len(target_ids)} 条发售状态"})

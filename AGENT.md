@@ -6,6 +6,8 @@
 
 以后默认按本文件执行；若用户当次指令更具体，以用户当次指令为准。
 
+改修前必须先阅读 `PROJECT_SPEC_LOCK.md`，并把其中验收标准作为回归保护基线。
+
 ## 项目路径
 
 - 开发目录：`E:\xf\AIPJ\videoTranslatePJ\deep-plus-06-14-V13-dev`
